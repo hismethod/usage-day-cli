@@ -23,6 +23,8 @@ import { paint, type Lang } from './ui.js';
 export const LAUNCH_AGENT_LABEL = 'com.ai-usage-widget.sync';
 /** The Mac app's own job (packages/mac Connection.swift): while it is loaded, the app sends for this Mac. */
 export const MAC_APP_AGENT_LABEL = 'app.aiusage.mac.sync';
+/** The Windows app's live sync (packages/windows sync.rs) runs the Node inside the app's package. */
+const WINDOWS_APP_NODE = /\\WindowsApps\\[^\\]+\\node\\node\.exe$/i;
 export const SYSTEMD_UNIT = 'ai-usage-sync';
 export const CRON_TAG = '# ai-usage-widget-sync';
 /** Task Scheduler names are shared by everyone on the PC: each Windows user gets their own task. */
@@ -37,6 +39,7 @@ const TEXT = {
     numbersOnly: 'Numbers only. Never email addresses, prompts, code or credentials.',
     scheduler: (what: string) => `Background sync is on (${what}). It runs while you use your AI tools.`,
     macApp: `The ${BRAND_CONFIG.name} app sends this Mac's usage from here on.`,
+    windowsApp: `The ${BRAND_CONFIG.name} app sends this PC's usage from here on.`,
     noScheduler: "Couldn't set up background sync on this computer. To keep syncing, run: ai-usage collect --push --live",
     collecting: 'Reading and sending your current usage... (a few seconds if the logs are large)',
     failed: (why: string) => `First sync failed: ${why}`,
@@ -52,6 +55,7 @@ const TEXT = {
     numbersOnly: '사용량 숫자만 보내요. 이메일, 프롬프트, 코드, 로그인 정보는 보내지 않아요.',
     scheduler: (what: string) => `쓰는 동안 백그라운드에서 자동으로 보내도록 등록했어요 (${what})`,
     macApp: `이 Mac은 ${BRAND_CONFIG.name} 앱이 이어서 보내요`,
+    windowsApp: `이 PC는 ${BRAND_CONFIG.name} 앱이 이어서 보내요`,
     noScheduler: '이 컴퓨터에는 백그라운드 작업을 등록하지 못했어요. 계속 보내려면 이 명령을 실행해 주세요: ai-usage collect --push --live',
     collecting: '지금 사용량을 읽어서 보내고 있어요... (로그가 많으면 몇 초 걸려요)',
     failed: (why: string) => `첫 데이터를 보내지 못했어요: ${why}`,
@@ -217,6 +221,18 @@ async function installLaunchAgent(homeDir: string, launchctl: (args: string[]) =
 async function macAppSyncs(homeDir: string, run: CommandRunner): Promise<boolean> {
   if (path.resolve(homeDir) !== os.homedir()) return false;
   return (await run('launchctl', ['print', `gui/${os.userInfo().uid}/${MAC_APP_AGENT_LABEL}`])).ok;
+}
+
+/**
+ * The Windows app's live sync holds this home (live.pid is its Node, inside the app's package), and
+ * this is the user's own home: its pid, else 0.
+ */
+async function windowsAppSyncs(homeDir: string, run: CommandRunner): Promise<number> {
+  if (path.resolve(homeDir) !== os.homedir()) return 0;
+  const pid = livePidIn(path.join(homeDir, '.ai-usage-widget'));
+  if (pid <= 0) return 0;
+  const res = await run('powershell', ['-NoProfile', '-Command', `(Get-Process -Id ${pid}).Path`]);
+  return res.ok && WINDOWS_APP_NODE.test(res.stdout.trim()) ? pid : 0;
 }
 
 const xmlEscape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -479,12 +495,18 @@ async function finishConnect(args: ConnectArgs, io: CliIo, defaults: ConnectDefa
   io.stdout(`  ${p.dim(t.numbersOnly)}`);
 
   let scheduler: string | null = null;
-  let macApp = false;
+  let appSends: string | null = null;
+  let appPid = 0;
   if (args.background && platform === 'darwin' && (await macAppSyncs(args.homeDir, io.run ?? systemRun))) {
     // The app's job already sends for this home: it starts again to read the token saved just now.
     await (io.run ?? systemRun)('launchctl', ['kickstart', '-k', `gui/${os.userInfo().uid}/${MAC_APP_AGENT_LABEL}`]);
     scheduler = MAC_APP_AGENT_LABEL;
-    macApp = true;
+    appSends = t.macApp;
+  } else if (args.background && platform === 'win32' && (appPid = await windowsAppSyncs(args.homeDir, io.run ?? systemRun))) {
+    // Ended, the app starts its sync again on its own, which reads the token saved just now.
+    endLiveSync(appPid);
+    scheduler = BRAND_CONFIG.name;
+    appSends = t.windowsApp;
   } else if (args.background && platform === 'darwin') {
     await installLaunchAgent(args.homeDir, io.launchctl ?? systemLaunchctl);
     scheduler = 'macOS launchd';
@@ -493,7 +515,7 @@ async function finishConnect(args: ConnectArgs, io: CliIo, defaults: ConnectDefa
   } else if (args.background && platform === 'win32') {
     scheduler = await installWindowsTask(args.homeDir, io.run ?? systemRun);
   }
-  if (scheduler) io.stdout(`${p.ok('✓')} ${macApp ? t.macApp : t.scheduler(scheduler)}`);
+  if (scheduler) io.stdout(`${p.ok('✓')} ${appSends ?? t.scheduler(scheduler)}`);
   else if (args.background) io.stdout(`${p.fail('!')} ${t.noScheduler}`);
   if (platform === 'linux' && process.env.WSL_DISTRO_NAME) io.stdout(`  ${p.dim(t.wsl)}`);
 
