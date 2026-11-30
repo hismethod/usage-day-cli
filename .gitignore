@@ -1,0 +1,5 @@
+node_modules/
+dist/
+*.tsbuildinfo
+# The build writes the bundle where the site serves it from.
+packages/web/

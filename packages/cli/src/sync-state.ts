@@ -1,0 +1,164 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ALL_ACCOUNTS_KEY, type HourlyTokenBucket, type IngestPayload } from '@ai-usage-widget/core';
+
+/**
+ * What this PC last got the server to store, so a 5-minute sync sends only the hours that changed.
+ *
+ * Every hourly bucket of the last 30 days used to go out on every sync: about 280k written rows a
+ * day for one person, over D1's free 100k. Now the first sync (and `--full`, and one a day as a
+ * self-heal) sends everything; the rest send the buckets whose numbers differ from what was last
+ * accepted, usually the current hour or two. The token totals in each snapshot still go every time.
+ *
+ * Kept in `~/.ai-usage-widget/sync-state.json` (mode 0600). Only numbers and hour stamps.
+ */
+export interface SyncState {
+  version: 1;
+  /** Which server and token these marks are for: a new pair starts over with a full send. */
+  target: string;
+  lastFullAt: number;
+  /** Per stream (device · source · account): hour start (ms) -> fingerprint the server accepted. */
+  sent: Record<string, Record<string, string>>;
+  /** Per local tool (provider · source · group): the account key its tokens went under when Orca last answered. */
+  tokenKeys?: Record<string, string>;
+}
+
+/** A full send at least this often, in case the server lost rows (restore, account re-added). */
+export const FULL_RESYNC_MS = 24 * 3600_000;
+
+export function syncStatePath(homeDir: string): string {
+  return path.join(homeDir, '.ai-usage-widget', 'sync-state.json');
+}
+
+/** Opaque: the state file must not become a second copy of the token. */
+export function syncTarget(server: string, token: string | undefined): string {
+  return crypto.createHash('sha256').update(`${server.replace(/\/+$/, '')}\n${token ?? ''}`).digest('hex').slice(0, 16);
+}
+
+export function readSyncState(file: string): SyncState | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as SyncState;
+    return raw?.version === 1 && typeof raw.target === 'string' && raw.sent && typeof raw.sent === 'object' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSyncState(file: string, state: SyncState): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
+}
+
+function streamKey(deviceId: string, s: IngestPayload['snapshots'][number]): string {
+  return [deviceId, s.providerId, s.sourceType, s.accountKey ?? ''].join('|');
+}
+
+function fingerprint(b: HourlyTokenBucket): string {
+  return [b.inputTokens, b.outputTokens, b.cacheTokens ?? 0, b.totalTokens, b.estimatedCostUsd ?? '', b.costBasis].join('|');
+}
+
+type Snapshot = IngestPayload['snapshots'][number];
+const tokenStream = (s: Snapshot) => [s.providerId, s.sourceType, s.providerGroup ?? ''].join('|');
+const carriesTokens = (s: Snapshot) => Boolean(s.tokens?.length || s.hourlyBuckets?.length);
+
+/**
+ * Orca decides whose a PC's tokens are (several Claude accounts share one log folder: "All
+ * accounts"; Antigravity's account is known only to Orca). On a sync where Orca does not answer,
+ * the tools alone would file the same logs under another key and resend every hour under it
+ * (2026-11-28: one such sync doubled a week of tokens). That sync keeps the keys Orca last gave;
+ * the tool's own limits stay on its login's card. A sync where Orca answered records its keys,
+ * except that a log once filed under "All accounts" stays there: Orca leaves out an account whose
+ * limits did not load this time, and "one account" would move the PC's whole history to it and
+ * back (2026-11-30, item 57).
+ * shortcut: a PC that really drops to one account keeps "All accounts"; reconnecting resets it.
+ */
+export function keepTokenKeys(
+  payload: IngestPayload,
+  state: SyncState | null,
+  orca: 'answered' | 'down' | 'off',
+): { payload: IngestPayload; tokenKeys: Record<string, string> } {
+  const remembered = state?.tokenKeys ?? {};
+  if (orca === 'off') return { payload, tokenKeys: remembered };
+  const snapshots = payload.snapshots.flatMap((s): Snapshot[] => {
+    const key = remembered[tokenStream(s)];
+    if (key === undefined || (orca === 'answered' && key !== ALL_ACCOUNTS_KEY)) return [s];
+    if (!carriesTokens(s) || key === (s.accountKey ?? '')) return [s];
+    const { tokens, hourlyBuckets, accountKey: _key, accountLabel: _label, planLabel: _plan, balance: _balance, ...common } = s;
+    const tokensOnly: Snapshot = {
+      ...common,
+      windows: [],
+      ...(tokens ? { tokens } : {}),
+      ...(hourlyBuckets ? { hourlyBuckets } : {}),
+      ...(key ? { accountKey: key } : {}),
+      ...(key === ALL_ACCOUNTS_KEY ? { accountLabel: 'All accounts' } : {}),
+    };
+    if (s.windows.length === 0 && !s.balance) return [tokensOnly];
+    const { tokens: _t, hourlyBuckets: _h, ...limitsOnly } = s;
+    return [tokensOnly, limitsOnly];
+  });
+  if (orca === 'down') return { payload: { ...payload, snapshots }, tokenKeys: remembered };
+  const tokenKeys = { ...remembered };
+  for (const s of snapshots) {
+    if (s.sourceType !== 'orca_plugin' && carriesTokens(s)) tokenKeys[tokenStream(s)] = s.accountKey ?? '';
+  }
+  return { payload: { ...payload, snapshots }, tokenKeys };
+}
+
+export interface PushPlan {
+  payload: IngestPayload;
+  full: boolean;
+  /** Hourly buckets in the planned payload, out of `totalBuckets` collected. */
+  bucketsSent: number;
+  totalBuckets: number;
+}
+
+/** The payload to push now: everything, or only the hours that changed since the last accepted push. */
+export function planPush(
+  payload: IngestPayload,
+  state: SyncState | null,
+  opts: { target: string; nowMs: number; forceFull?: boolean },
+): PushPlan {
+  const totalBuckets = payload.snapshots.reduce((n, s) => n + (s.hourlyBuckets?.length ?? 0), 0);
+  const full =
+    Boolean(opts.forceFull) || !state || state.target !== opts.target || opts.nowMs - state.lastFullAt >= FULL_RESYNC_MS;
+  if (full) return { payload, full, bucketsSent: totalBuckets, totalBuckets };
+
+  let bucketsSent = 0;
+  const snapshots = payload.snapshots.map((snapshot) => {
+    if (!snapshot.hourlyBuckets) return snapshot;
+    const sent = state.sent[streamKey(payload.deviceId, snapshot)] ?? {};
+    const changed = snapshot.hourlyBuckets.filter((b) => sent[String(b.hourStartMs)] !== fingerprint(b));
+    bucketsSent += changed.length;
+    const { hourlyBuckets: _all, ...rest } = snapshot;
+    return changed.length > 0 ? { ...rest, hourlyBuckets: changed } : rest;
+  });
+  return { payload: { ...payload, snapshots }, full, bucketsSent, totalBuckets };
+}
+
+/**
+ * After the server accepted a push: it now holds every bucket of `collected` (the unchanged ones
+ * were already there). Hours that aged out of the collection drop out of the state too.
+ */
+export function recordPush(
+  state: SyncState | null,
+  collected: IngestPayload,
+  opts: { target: string; nowMs: number; full: boolean; tokenKeys?: Record<string, string> },
+): SyncState {
+  const sameTarget = state?.target === opts.target;
+  const sent: SyncState['sent'] = sameTarget && !opts.full ? { ...state!.sent } : {};
+  for (const snapshot of collected.snapshots) {
+    if (!snapshot.hourlyBuckets) continue;
+    sent[streamKey(collected.deviceId, snapshot)] = Object.fromEntries(
+      snapshot.hourlyBuckets.map((b) => [String(b.hourStartMs), fingerprint(b)]),
+    );
+  }
+  return {
+    version: 1,
+    target: opts.target,
+    lastFullAt: opts.full ? opts.nowMs : (state?.lastFullAt ?? opts.nowMs),
+    sent,
+    ...((opts.tokenKeys ?? state?.tokenKeys) ? { tokenKeys: opts.tokenKeys ?? state?.tokenKeys } : {}),
+  };
+}

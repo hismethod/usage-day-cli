@@ -1,0 +1,1582 @@
+import {
+  ALL_ACCOUNTS_KEY,
+  DEFAULT_ACCOUNT_KEY,
+  PROVIDER_GROUP_LABELS,
+  TOKEN_PERIODS,
+  resolveProviderGroup,
+  type BalanceInfo,
+  type CostBasis,
+  type DailyHistoryPoint,
+  type EvaluatedUsageWindow,
+  type HourlyTokenBucket,
+  type PeriodCostBreakdown,
+  type PrimaryWindowView,
+  type ProviderSnapshot,
+  type ProviderSourceDetail,
+  type SourceType,
+  type TokenUsagePeriod,
+  type TokenUsageSummary,
+  type UsageWindow,
+  type WidgetProviderView,
+  type WidgetSummaryResponse,
+  type WindowStatus,
+} from './schemas.js';
+import { modelLimitName, ownModelRank } from './model-limits.js';
+
+export const DEFAULT_STALE_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour per MVP spec
+
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+
+export interface TokenUsageRecord {
+  timestampMs: number;
+  model?: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  /** Optional pre-calculated cost in USD; when omitted, estimated from model pricing table. */
+  costUsd?: number | null;
+}
+
+interface ModelPricingPerMillion {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+/**
+ * Best-effort public API list-price table (USD per 1M tokens) for local estimation.
+ * Local CLI subscription logs do not include billed dollar amounts, so estimatedCostUsd
+ * reflects API-equivalent value (`costBasis: 'api_equivalent'`).
+ */
+const MODEL_PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricingPerMillion }> = [
+  // Anthropic Claude family
+  {
+    match: /claude[-_]?opus/i,
+    pricing: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
+  },
+  {
+    match: /claude[-_]?sonnet/i,
+    pricing: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+  },
+  {
+    match: /claude[-_]?haiku/i,
+    pricing: { input: 0.8, output: 4, cacheRead: 0.08, cacheWrite: 1.0 },
+  },
+  {
+    match: /claude/i,
+    pricing: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+  },
+  // OpenAI / Codex family
+  {
+    match: /(?:gpt-4o-mini|o4-mini|o3-mini|gpt-5-mini|codex-mini)/i,
+    pricing: { input: 0.6, output: 2.4, cacheRead: 0.15, cacheWrite: 0.6 },
+  },
+  {
+    match: /(?:gpt-5|gpt-6|o3|codex)/i,
+    pricing: { input: 2.5, output: 10, cacheRead: 0.625, cacheWrite: 2.5 },
+  },
+  {
+    match: /gpt-4/i,
+    pricing: { input: 2.5, output: 10, cacheRead: 1.25, cacheWrite: 2.5 },
+  },
+  // Google Gemini family
+  {
+    match: /gemini.*flash/i,
+    pricing: { input: 0.15, output: 0.6, cacheRead: 0.0375, cacheWrite: 0.15 },
+  },
+  {
+    match: /gemini/i,
+    pricing: { input: 1.25, output: 10, cacheRead: 0.3125, cacheWrite: 1.25 },
+  },
+  // xAI Grok family
+  {
+    match: /grok.*(?:mini|fast)/i,
+    pricing: { input: 0.2, output: 0.5, cacheRead: 0.05, cacheWrite: 0.2 },
+  },
+  {
+    match: /grok/i,
+    pricing: { input: 3, output: 15, cacheRead: 0.75, cacheWrite: 3 },
+  },
+];
+
+export function estimateRecordCostUsd(record: TokenUsageRecord): number | null {
+  if (typeof record.costUsd === 'number' && Number.isFinite(record.costUsd)) {
+    return Math.max(0, record.costUsd);
+  }
+  if (!record.model) {
+    return null;
+  }
+
+  const rule = MODEL_PRICING_RULES.find((entry) => entry.match.test(record.model ?? ''));
+  if (!rule) {
+    return null;
+  }
+
+  const input = Math.max(0, record.inputTokens);
+  const output = Math.max(0, record.outputTokens);
+  const cacheRead = Math.max(0, record.cacheReadTokens ?? 0);
+  const cacheWrite = Math.max(0, record.cacheCreationTokens ?? 0);
+
+  const usd =
+    (input * rule.pricing.input +
+      output * rule.pricing.output +
+      cacheRead * rule.pricing.cacheRead +
+      cacheWrite * rule.pricing.cacheWrite) /
+    1_000_000;
+
+  return usd;
+}
+
+export interface TimezoneOptions {
+  /** IANA timezone name (e.g. 'Asia/Seoul', 'America/Los_Angeles', 'UTC'). */
+  timezone?: string;
+  /**
+   * Minutes east of UTC (ISO-8601 convention: KST UTC+9 = +540, PST UTC-8 = -480).
+   * Note: this is the negation of JS `Date.prototype.getTimezoneOffset()`.
+   */
+  tzOffsetMinutes?: number;
+  /** Explicit local midnight epoch ms; takes highest precedence when supplied. */
+  todayStartMs?: number;
+}
+
+export function getSystemTimezone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz && /^[A-Za-z0-9_/+.-]+$/.test(tz)) {
+      return tz;
+    }
+  } catch {
+    // Fallback to UTC
+  }
+  return 'UTC';
+}
+
+export function getSystemTzOffsetMinutes(nowMs = Date.now()): number {
+  const offset = -new Date(nowMs).getTimezoneOffset();
+  return Object.is(offset, -0) ? 0 : offset;
+}
+
+export function isValidTimeZone(timeZone: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface ZonedParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+function getZonedDateParts(epochMs: number, timeZone: string): ZonedParts {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  const parts = fmt.formatToParts(new Date(epochMs));
+  const map: Record<string, number> = {};
+  for (const part of parts) {
+    if (part.type !== 'literal') {
+      map[part.type] = Number.parseInt(part.value, 10);
+    }
+  }
+  return {
+    year: map.year ?? 1970,
+    month: map.month ?? 1,
+    day: map.day ?? 1,
+    hour: map.hour === 24 ? 0 : (map.hour ?? 0),
+    minute: map.minute ?? 0,
+    second: map.second ?? 0,
+  };
+}
+
+export function getTimezoneOffsetMinutesAt(epochMs: number, timeZone: string): number {
+  const p = getZonedDateParts(epochMs, timeZone);
+  const asUtcMs = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  const flooredEpoch = Math.floor(epochMs / 1000) * 1000;
+  const mins = Math.round((asUtcMs - flooredEpoch) / 60_000);
+  return Object.is(mins, -0) ? 0 : mins;
+}
+
+export function getUtcDayStartMs(nowMs: number): number {
+  const date = new Date(nowMs);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+}
+
+export function getZonedDayStartMs(nowMs: number, timeZone: string): number {
+  const p = getZonedDateParts(nowMs, timeZone);
+  const targetLocalAsUtc = Date.UTC(p.year, p.month - 1, p.day, 0, 0, 0);
+  const offsetNow = getTimezoneOffsetMinutesAt(nowMs, timeZone);
+  let guess = targetLocalAsUtc - offsetNow * 60_000;
+  // Refine once in case a DST boundary sits between midnight and nowMs
+  const offsetAtGuess = getTimezoneOffsetMinutesAt(guess, timeZone);
+  guess = targetLocalAsUtc - offsetAtGuess * 60_000;
+  return guess;
+}
+
+export function getOffsetDayStartMs(nowMs: number, tzOffsetMinutes: number): number {
+  const offsetMs = tzOffsetMinutes * 60_000;
+  const shifted = new Date(nowMs + offsetMs);
+  const midnightShifted = Date.UTC(
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth(),
+    shifted.getUTCDate(),
+  );
+  return midnightShifted - offsetMs;
+}
+
+export interface ResolvedTimezoneContext {
+  timezone: string;
+  tzOffsetMinutes: number;
+  todayStartMs: number;
+}
+
+export function resolveTimezoneContext(
+  nowMs: number,
+  options: TimezoneOptions = {},
+): ResolvedTimezoneContext {
+  if (options.timezone && isValidTimeZone(options.timezone)) {
+    const tzOffsetMinutes =
+      options.tzOffsetMinutes ?? getTimezoneOffsetMinutesAt(nowMs, options.timezone);
+    const todayStartMs =
+      options.todayStartMs ?? getZonedDayStartMs(nowMs, options.timezone);
+    return {
+      timezone: options.timezone,
+      tzOffsetMinutes,
+      todayStartMs,
+    };
+  }
+
+  if (typeof options.tzOffsetMinutes === 'number' && Number.isFinite(options.tzOffsetMinutes)) {
+    const clampedOffset = Math.max(-720, Math.min(840, Math.round(options.tzOffsetMinutes)));
+    const todayStartMs = options.todayStartMs ?? getOffsetDayStartMs(nowMs, clampedOffset);
+    const sign = clampedOffset >= 0 ? '+' : '-';
+    const absH = Math.floor(Math.abs(clampedOffset) / 60);
+    const absM = Math.abs(clampedOffset) % 60;
+    const label =
+      clampedOffset === 0
+        ? 'UTC'
+        : `UTC${sign}${String(absH).padStart(2, '0')}${absM > 0 ? `:${String(absM).padStart(2, '0')}` : ''}`;
+    return {
+      timezone: label,
+      tzOffsetMinutes: clampedOffset,
+      todayStartMs,
+    };
+  }
+
+  return {
+    timezone: 'UTC',
+    tzOffsetMinutes: 0,
+    todayStartMs: options.todayStartMs ?? getUtcDayStartMs(nowMs),
+  };
+}
+
+export function getLocalDayStartMs(nowMs: number, options: TimezoneOptions = {}): number {
+  return resolveTimezoneContext(nowMs, options).todayStartMs;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function formatLocalDateKey(epochMs: number, options: TimezoneOptions = {}): string {
+  if (options.timezone && isValidTimeZone(options.timezone)) {
+    const p = getZonedDateParts(epochMs, options.timezone);
+    return `${p.year}-${pad2(p.month)}-${pad2(p.day)}`;
+  }
+  const offsetMs = (options.tzOffsetMinutes ?? 0) * 60_000;
+  const d = new Date(epochMs + offsetMs);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+export interface AggregateTokensOptions extends TimezoneOptions {
+  nowMs?: number;
+  costBasis?: CostBasis;
+}
+
+export function aggregateTokenRecords(
+  records: TokenUsageRecord[],
+  options: AggregateTokensOptions = {},
+): TokenUsageSummary[] {
+  const nowMs = options.nowMs ?? Date.now();
+  const costBasis: CostBasis = options.costBasis ?? 'api_equivalent';
+  const todayStartMs = getLocalDayStartMs(nowMs, options);
+  const cutoffs: Record<TokenUsagePeriod, number> = {
+    today: todayStartMs,
+    '7d': nowMs - 7 * DAY_MS,
+    '30d': nowMs - 30 * DAY_MS,
+  };
+
+  const buckets = new Map<
+    TokenUsagePeriod,
+    {
+      inputTokens: number;
+      outputTokens: number;
+      cacheTokens: number;
+      costSum: number;
+      hasKnownCost: boolean;
+    }
+  >();
+
+  for (const period of TOKEN_PERIODS) {
+    buckets.set(period, {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheTokens: 0,
+      costSum: 0,
+      hasKnownCost: false,
+    });
+  }
+
+  for (const record of records) {
+    if (!Number.isFinite(record.timestampMs) || record.timestampMs > nowMs + 60_000) {
+      continue;
+    }
+
+    const input = Math.max(0, Math.round(record.inputTokens));
+    const output = Math.max(0, Math.round(record.outputTokens));
+    const cache = Math.max(
+      0,
+      Math.round((record.cacheReadTokens ?? 0) + (record.cacheCreationTokens ?? 0)),
+    );
+    const cost = estimateRecordCostUsd(record);
+
+    for (const period of TOKEN_PERIODS) {
+      if (record.timestampMs >= cutoffs[period]) {
+        const bucket = buckets.get(period)!;
+        bucket.inputTokens += input;
+        bucket.outputTokens += output;
+        bucket.cacheTokens += cache;
+        if (cost !== null) {
+          bucket.costSum += cost;
+          bucket.hasKnownCost = true;
+        }
+      }
+    }
+  }
+
+  return TOKEN_PERIODS.map((period) => {
+    const bucket = buckets.get(period)!;
+    const totalTokens = bucket.inputTokens + bucket.outputTokens + bucket.cacheTokens;
+    const summary: TokenUsageSummary = {
+      period,
+      inputTokens: bucket.inputTokens,
+      outputTokens: bucket.outputTokens,
+      totalTokens,
+      estimatedCostUsd: bucket.hasKnownCost ? Number(bucket.costSum.toFixed(4)) : null,
+      costBasis,
+    };
+    if (bucket.cacheTokens > 0) {
+      summary.cacheTokens = bucket.cacheTokens;
+    }
+    return summary;
+  });
+}
+
+export interface AggregateHourlyBucketsOptions {
+  nowMs?: number;
+  maxDays?: number;
+  costBasis?: CostBasis;
+}
+
+/**
+ * Aggregates raw token records into UTC hour-aligned buckets (`hourStartMs`) for server history storage
+ * and arbitrary client-timezone daily/today re-aggregation.
+ */
+export function aggregateHourlyTokenBuckets(
+  records: TokenUsageRecord[],
+  options: AggregateHourlyBucketsOptions = {},
+): HourlyTokenBucket[] {
+  const nowMs = options.nowMs ?? Date.now();
+  const maxDays = options.maxDays ?? 31;
+  const costBasis: CostBasis = options.costBasis ?? 'api_equivalent';
+  const minCutoff = Math.floor((nowMs - maxDays * DAY_MS) / HOUR_MS) * HOUR_MS;
+
+  const byHour = new Map<
+    number,
+    {
+      inputTokens: number;
+      outputTokens: number;
+      cacheTokens: number;
+      costSum: number;
+      hasKnownCost: boolean;
+    }
+  >();
+
+  for (const record of records) {
+    if (!Number.isFinite(record.timestampMs) || record.timestampMs > nowMs + 60_000) {
+      continue;
+    }
+    const hourStartMs = Math.floor(record.timestampMs / HOUR_MS) * HOUR_MS;
+    if (hourStartMs < minCutoff || hourStartMs < 0) continue;
+
+    const input = Math.max(0, Math.round(record.inputTokens));
+    const output = Math.max(0, Math.round(record.outputTokens));
+    const cache = Math.max(
+      0,
+      Math.round((record.cacheReadTokens ?? 0) + (record.cacheCreationTokens ?? 0)),
+    );
+    const cost = estimateRecordCostUsd(record);
+    if (input + output + cache === 0 && (cost === null || cost === 0)) continue;
+
+    let acc = byHour.get(hourStartMs);
+    if (!acc) {
+      acc = {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheTokens: 0,
+        costSum: 0,
+        hasKnownCost: false,
+      };
+      byHour.set(hourStartMs, acc);
+    }
+    acc.inputTokens += input;
+    acc.outputTokens += output;
+    acc.cacheTokens += cache;
+    if (cost !== null) {
+      acc.costSum += cost;
+      acc.hasKnownCost = true;
+    }
+  }
+
+  return [...byHour.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .slice(-768)
+    .map(([hourStartMs, acc]) => {
+      const totalTokens = acc.inputTokens + acc.outputTokens + acc.cacheTokens;
+      const bucket: HourlyTokenBucket = {
+        hourStartMs,
+        inputTokens: acc.inputTokens,
+        outputTokens: acc.outputTokens,
+        totalTokens,
+        estimatedCostUsd: acc.hasKnownCost ? Number(acc.costSum.toFixed(4)) : null,
+        costBasis,
+      };
+      if (acc.cacheTokens > 0) {
+        bucket.cacheTokens = acc.cacheTokens;
+      }
+      return bucket;
+    });
+}
+
+export interface FreshnessResult {
+  ageMs: number;
+  isStale: boolean;
+}
+
+export function computeFreshness(
+  updatedAt: number,
+  nowMs = Date.now(),
+  staleThresholdMs = DEFAULT_STALE_THRESHOLD_MS,
+): FreshnessResult {
+  const ageMs = Math.max(0, Math.round(nowMs - updatedAt));
+  return {
+    ageMs,
+    isStale: ageMs >= staleThresholdMs,
+  };
+}
+
+export function isSnapshotStale(
+  snapshot: Pick<ProviderSnapshot, 'updatedAt'>,
+  nowMs = Date.now(),
+  staleThresholdMs = DEFAULT_STALE_THRESHOLD_MS,
+): boolean {
+  return computeFreshness(snapshot.updatedAt, nowMs, staleThresholdMs).isStale;
+}
+
+/**
+ * Evaluates a single usage window honestly:
+ * - If `resetsAt !== null && resetsAt <= nowMs`, returns `windowStatus: 'reset_elapsed'`
+ *   WITHOUT faking `usedPercent` to 0 so the UI can clearly state
+ *   "리셋 지남 · 마지막 기록 N% (M시간 전)".
+ * - Else if the snapshot is stale (`nowMs - snapshotUpdatedAt >= staleThresholdMs`),
+ *   returns `windowStatus: 'stale'`.
+ * - Otherwise returns `windowStatus: 'active'`.
+ */
+export function evaluateUsageWindow(
+  window: UsageWindow,
+  snapshotUpdatedAt: number,
+  nowMs = Date.now(),
+  staleThresholdMs = DEFAULT_STALE_THRESHOLD_MS,
+): EvaluatedUsageWindow {
+  const clampedUsed = Math.min(100, Math.max(0, Number(window.usedPercent.toFixed(2))));
+  const remainingPercent = Number((100 - clampedUsed).toFixed(2));
+  const freshness = computeFreshness(snapshotUpdatedAt, nowMs, staleThresholdMs);
+
+  let windowStatus: WindowStatus;
+  let resetInMs: number | null = null;
+  let resetElapsedMs: number | null = null;
+
+  if (window.resetsAt !== null && window.resetsAt <= nowMs) {
+    windowStatus = 'reset_elapsed';
+    resetElapsedMs = Math.max(0, Math.round(nowMs - window.resetsAt));
+  } else {
+    if (window.resetsAt !== null) {
+      resetInMs = Math.max(0, Math.round(window.resetsAt - nowMs));
+    }
+    windowStatus = freshness.isStale ? 'stale' : 'active';
+  }
+
+  return {
+    key: window.key,
+    label: window.label,
+    usedPercent: clampedUsed,
+    remainingPercent,
+    resetsAt: window.resetsAt,
+    windowStatus,
+    resetInMs,
+    resetElapsedMs,
+  };
+}
+
+const WINDOW_ORDER = ['session_5h', 'weekly_7d', 'monthly_30d'];
+const SESSION_KEY = /^session_\d{1,2}h$/;
+/** A `session_<n>h` window (Grok's 2 hours) ranks where the 5-hour one does. */
+const windowRankKey = (key: string) => (SESSION_KEY.test(key) ? 'session_5h' : key);
+
+export function selectPrimaryWindow(
+  windows: UsageWindow[],
+  options: { snapshotUpdatedAt?: number; nowMs?: number; staleThresholdMs?: number } = {},
+): PrimaryWindowView | null {
+  if (windows.length === 0) {
+    return null;
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  const snapshotUpdatedAt = options.snapshotUpdatedAt ?? nowMs;
+  const staleThresholdMs = options.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
+
+  const evaluated: EvaluatedUsageWindow[] = windows.map((w) =>
+    'windowStatus' in w
+      ? (w as EvaluatedUsageWindow)
+      : evaluateUsageWindow(w, snapshotUpdatedAt, nowMs, staleThresholdMs),
+  );
+
+  let chosen = evaluated[0]!;
+  for (const key of WINDOW_ORDER) {
+    const match = evaluated.find((w) => windowRankKey(w.key) === key);
+    if (match) {
+      chosen = match;
+      break;
+    }
+  }
+
+  return {
+    key: chosen.key,
+    label: chosen.label,
+    usedPercent: chosen.usedPercent,
+    remainingPercent: chosen.remainingPercent,
+    resetsAt: chosen.resetsAt,
+    windowStatus: chosen.windowStatus,
+    resetInMs: chosen.resetInMs,
+    resetElapsedMs: chosen.resetElapsedMs,
+  };
+}
+
+export interface StoredDeviceSnapshot {
+  deviceId: string;
+  snapshot: ProviderSnapshot;
+  /** When the server last stored it (newer means the collector's current choice of key). */
+  ingestedAt?: number;
+}
+
+/**
+ * A PC's local log is one stream per tool (Claude Code, Codex, Antigravity), whatever key it was
+ * filed under. If it ever sits under two keys (a sync that keyed it differently, stored before the
+ * server folded such rows on ingest), only the key of its newest snapshot keeps the tokens; an older
+ * key keeps its limits and gives up the hours, and only hours the newer key lacks move over.
+ * Counted once, on one card: no account and no period is ever counted twice.
+ */
+export function oneKeyPerLocalLog(
+  records: StoredDeviceSnapshot[],
+  buckets: StoredHourlyBucketRecord[],
+): { records: StoredDeviceSnapshot[]; buckets: StoredHourlyBucketRecord[] } {
+  const stream = (deviceId: string, providerId: string, sourceType: string) => `${deviceId}::${providerId}::${sourceType}`;
+  const when = (r: StoredDeviceSnapshot) => r.ingestedAt ?? r.snapshot.updatedAt;
+  const current = new Map<string, StoredDeviceSnapshot>();
+  for (const r of records) {
+    if (r.snapshot.sourceType !== 'cli' || !(r.snapshot.tokens?.length || r.snapshot.hourlyBuckets?.length)) continue;
+    const id = stream(r.deviceId, r.snapshot.providerId, r.snapshot.sourceType);
+    const prev = current.get(id);
+    if (!prev || when(r) > when(prev)) current.set(id, r);
+  }
+  const keyOf = (id: string) => current.get(id)?.snapshot.accountKey ?? '';
+  const superseded = (deviceId: string, providerId: string, sourceType: string, accountKey?: string) => {
+    const id = stream(deviceId, providerId, sourceType);
+    return sourceType === 'cli' && current.has(id) && keyOf(id) !== (accountKey ?? '');
+  };
+
+  const kept: StoredDeviceSnapshot[] = [];
+  for (const r of records) {
+    const s = r.snapshot;
+    if (!superseded(r.deviceId, s.providerId, s.sourceType, s.accountKey)) {
+      kept.push(r);
+      continue;
+    }
+    if (s.windows.length === 0 && !s.balance) continue;
+    const { tokens: _tokens, hourlyBuckets: _hours, ...limitsOnly } = s;
+    kept.push({ ...r, snapshot: limitsOnly });
+  }
+
+  const held = new Set<string>();
+  for (const b of buckets) {
+    if (!superseded(b.deviceId, b.providerId, b.sourceType, b.accountKey)) held.add(`${stream(b.deviceId, b.providerId, b.sourceType)}::${b.bucket.hourStartMs}`);
+  }
+  const moved: StoredHourlyBucketRecord[] = [];
+  for (const b of buckets) {
+    if (!superseded(b.deviceId, b.providerId, b.sourceType, b.accountKey)) {
+      moved.push(b);
+      continue;
+    }
+    const hour = `${stream(b.deviceId, b.providerId, b.sourceType)}::${b.bucket.hourStartMs}`;
+    if (held.has(hour)) continue;
+    held.add(hour);
+    const key = keyOf(stream(b.deviceId, b.providerId, b.sourceType));
+    const { accountKey: _old, ...rest } = b;
+    moved.push(key ? { ...rest, accountKey: key } : rest);
+  }
+  return { records: kept, buckets: moved };
+}
+
+/**
+ * One service, one token row, unless every PC can name its account. Claude Code's logs never say
+ * which account served a request: a PC with several accounts files them under "All accounts", a PC
+ * with one under that account, and side by side that read as two accounts (2026-11-30, item 57).
+ * When any PC log of a service names no account, every PC log of that service joins the "All
+ * accounts" card; limits stay on their own cards, and each token is still counted once.
+ */
+export function poolUnattributedLogs(
+  records: StoredDeviceSnapshot[],
+  buckets: StoredHourlyBucketRecord[],
+): { records: StoredDeviceSnapshot[]; buckets: StoredHourlyBucketRecord[] } {
+  const groupOf = (s: ProviderSnapshot) => resolveProviderGroup(s.providerId, s.providerGroup);
+  const isLog = (s: ProviderSnapshot) => s.sourceType === 'cli' && Boolean(s.tokens?.length || s.hourlyBuckets?.length);
+  const keys = new Map<string, Set<string>>();
+  for (const { snapshot: s } of records) {
+    if (isLog(s)) keys.set(groupOf(s), (keys.get(groupOf(s)) ?? new Set<string>()).add(s.accountKey ?? DEFAULT_ACCOUNT_KEY));
+  }
+  const pooled = new Set(
+    [...keys].filter(([, k]) => k.size > 1 && (k.has(ALL_ACCOUNTS_KEY) || k.has(DEFAULT_ACCOUNT_KEY))).map(([group]) => group),
+  );
+  if (pooled.size === 0) return { records, buckets };
+
+  const moved = new Set<string>();
+  const out = records.flatMap((r): StoredDeviceSnapshot[] => {
+    const s = r.snapshot;
+    if (!isLog(s) || !pooled.has(groupOf(s)) || s.accountKey === ALL_ACCOUNTS_KEY) return [r];
+    moved.add(sourceKey(r.deviceId, s.providerId, s.sourceType, s.accountKey));
+    const { tokens, hourlyBuckets, accountKey: _key, accountLabel: _label, planLabel: _plan, balance, windows, ...common } = s;
+    const pool: StoredDeviceSnapshot = {
+      ...r,
+      snapshot: {
+        ...common,
+        accountKey: ALL_ACCOUNTS_KEY,
+        accountLabel: 'All accounts',
+        windows: [],
+        ...(tokens ? { tokens } : {}),
+        ...(hourlyBuckets ? { hourlyBuckets } : {}),
+      },
+    };
+    if (windows.length === 0 && !balance) return [pool];
+    const { tokens: _t, hourlyBuckets: _h, ...limitsOnly } = s;
+    return [pool, { ...r, snapshot: limitsOnly }];
+  });
+  return {
+    records: out,
+    buckets: buckets.map((b) =>
+      moved.has(sourceKey(b.deviceId, b.providerId, b.sourceType, b.accountKey)) ? { ...b, accountKey: ALL_ACCOUNTS_KEY } : b,
+    ),
+  };
+}
+
+export interface StoredHourlyBucketRecord {
+  deviceId: string;
+  providerId: string;
+  providerGroup: string;
+  sourceType: SourceType;
+  /** Absent for sources that name no account. */
+  accountKey?: string;
+  bucket: HourlyTokenBucket;
+}
+
+const SOURCE_WINDOW_PRIORITY: Record<SourceType, number> = {
+  extension: 5,
+  cli: 4,
+  mobile_webview: 3,
+  orca_plugin: 2,
+  api_key: 1,
+};
+
+/**
+ * Local per-device log collectors (`cli`, `orca_plugin`) hold distinct usage per machine,
+ * so multi-device tokens are summed. Account-wide API collectors (`api_key`, `extension`, `mobile_webview`)
+ * report global usage, so only the freshest snapshot is kept to avoid multi-device double-counting.
+ */
+function isAdditiveAcrossDevices(sourceType: SourceType): boolean {
+  return sourceType === 'cli' || sourceType === 'orca_plugin';
+}
+
+/** One collector's stream: a device, a channel, and the account it reports for. */
+function sourceKey(deviceId: string, providerId: string, sourceType: string, accountKey?: string): string {
+  return `${deviceId}::${providerId}::${sourceType}::${accountKey ?? ''}`;
+}
+
+function chooseMergedDisplayName(group: string, items: StoredDeviceSnapshot[]): string {
+  const label = PROVIDER_GROUP_LABELS[group];
+  if (label) return label;
+  const sorted = [...items].sort((a, b) => {
+    const pDiff =
+      (SOURCE_WINDOW_PRIORITY[b.snapshot.sourceType] ?? 0) -
+      (SOURCE_WINDOW_PRIORITY[a.snapshot.sourceType] ?? 0);
+    if (pDiff !== 0) return pDiff;
+    return b.snapshot.updatedAt - a.snapshot.updatedAt;
+  });
+  return sorted[0]?.snapshot.displayName ?? group;
+}
+
+function computeTokensFromHourlyBuckets(
+  buckets: HourlyTokenBucket[],
+  nowMs: number,
+  todayStartMs: number,
+): { summaries: TokenUsageSummary[]; costBreakdown: PeriodCostBreakdown[] } {
+  const cutoffs: Record<TokenUsagePeriod, number> = {
+    today: todayStartMs,
+    '7d': nowMs - 7 * DAY_MS,
+    '30d': nowMs - 30 * DAY_MS,
+  };
+
+  const periodAcc = new Map<
+    TokenUsagePeriod,
+    {
+      inputTokens: number;
+      outputTokens: number;
+      cacheTokens: number;
+      billedUsd: number;
+      apiEquivalentUsd: number;
+      hasBilled: boolean;
+      hasApiEq: boolean;
+    }
+  >();
+
+  for (const period of TOKEN_PERIODS) {
+    periodAcc.set(period, {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheTokens: 0,
+      billedUsd: 0,
+      apiEquivalentUsd: 0,
+      hasBilled: false,
+      hasApiEq: false,
+    });
+  }
+
+  for (const bucket of buckets) {
+    if (bucket.hourStartMs > nowMs + HOUR_MS) continue;
+    for (const period of TOKEN_PERIODS) {
+      // Include buckets overlapping the period window
+      if (bucket.hourStartMs + HOUR_MS > cutoffs[period]) {
+        const acc = periodAcc.get(period)!;
+        acc.inputTokens += bucket.inputTokens;
+        acc.outputTokens += bucket.outputTokens;
+        acc.cacheTokens += bucket.cacheTokens ?? 0;
+        if (bucket.estimatedCostUsd !== null) {
+          if (bucket.costBasis === 'billed') {
+            acc.billedUsd += bucket.estimatedCostUsd;
+            acc.hasBilled = true;
+          } else {
+            acc.apiEquivalentUsd += bucket.estimatedCostUsd;
+            acc.hasApiEq = true;
+          }
+        }
+      }
+    }
+  }
+
+  const summaries: TokenUsageSummary[] = TOKEN_PERIODS.map((period) => {
+    const acc = periodAcc.get(period)!;
+    const totalTokens = acc.inputTokens + acc.outputTokens + acc.cacheTokens;
+    const hasCost = acc.hasBilled || acc.hasApiEq;
+    const costBasis: CostBasis = acc.hasBilled && !acc.hasApiEq ? 'billed' : 'api_equivalent';
+    const costSum = acc.billedUsd + acc.apiEquivalentUsd;
+    const summary: TokenUsageSummary = {
+      period,
+      inputTokens: acc.inputTokens,
+      outputTokens: acc.outputTokens,
+      totalTokens,
+      estimatedCostUsd: hasCost ? Number(costSum.toFixed(4)) : null,
+      costBasis,
+    };
+    if (acc.cacheTokens > 0) {
+      summary.cacheTokens = acc.cacheTokens;
+    }
+    return summary;
+  });
+
+  const costBreakdown: PeriodCostBreakdown[] = TOKEN_PERIODS.map((period) => {
+    const acc = periodAcc.get(period)!;
+    return {
+      period,
+      billedUsd: Number(acc.billedUsd.toFixed(4)),
+      apiEquivalentUsd: Number(acc.apiEquivalentUsd.toFixed(4)),
+    };
+  });
+
+  return { summaries, costBreakdown };
+}
+
+function mergeTokenSummariesList(
+  tokenSets: TokenUsageSummary[][],
+): { summaries: TokenUsageSummary[]; costBreakdown: PeriodCostBreakdown[] } {
+  const periodAcc = new Map<
+    TokenUsagePeriod,
+    {
+      inputTokens: number;
+      outputTokens: number;
+      cacheTokens: number;
+      totalTokens: number;
+      billedUsd: number;
+      apiEquivalentUsd: number;
+      hasBilled: boolean;
+      hasApiEq: boolean;
+    }
+  >();
+
+  for (const period of TOKEN_PERIODS) {
+    periodAcc.set(period, {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheTokens: 0,
+      totalTokens: 0,
+      billedUsd: 0,
+      apiEquivalentUsd: 0,
+      hasBilled: false,
+      hasApiEq: false,
+    });
+  }
+
+  for (const list of tokenSets) {
+    for (const item of list) {
+      const acc = periodAcc.get(item.period);
+      if (!acc) continue;
+      acc.inputTokens += item.inputTokens;
+      acc.outputTokens += item.outputTokens;
+      acc.cacheTokens += item.cacheTokens ?? 0;
+      acc.totalTokens += item.totalTokens;
+      if (item.estimatedCostUsd !== null) {
+        if (item.costBasis === 'billed') {
+          acc.billedUsd += item.estimatedCostUsd;
+          acc.hasBilled = true;
+        } else {
+          acc.apiEquivalentUsd += item.estimatedCostUsd;
+          acc.hasApiEq = true;
+        }
+      }
+    }
+  }
+
+  const summaries: TokenUsageSummary[] = TOKEN_PERIODS.map((period) => {
+    const acc = periodAcc.get(period)!;
+    const hasCost = acc.hasBilled || acc.hasApiEq;
+    const costBasis: CostBasis = acc.hasBilled && !acc.hasApiEq ? 'billed' : 'api_equivalent';
+    const summary: TokenUsageSummary = {
+      period,
+      inputTokens: acc.inputTokens,
+      outputTokens: acc.outputTokens,
+      totalTokens: acc.totalTokens,
+      estimatedCostUsd: hasCost ? Number((acc.billedUsd + acc.apiEquivalentUsd).toFixed(4)) : null,
+      costBasis,
+    };
+    if (acc.cacheTokens > 0) {
+      summary.cacheTokens = acc.cacheTokens;
+    }
+    return summary;
+  });
+
+  const costBreakdown: PeriodCostBreakdown[] = TOKEN_PERIODS.map((period) => {
+    const acc = periodAcc.get(period)!;
+    return {
+      period,
+      billedUsd: Number(acc.billedUsd.toFixed(4)),
+      apiEquivalentUsd: Number(acc.apiEquivalentUsd.toFixed(4)),
+    };
+  });
+
+  return { summaries, costBreakdown };
+}
+
+function redactCostFromSummaries(
+  summaries: TokenUsageSummary[] | undefined,
+): TokenUsageSummary[] | undefined {
+  if (!summaries) return undefined;
+  return summaries.map((s) => ({
+    ...s,
+    estimatedCostUsd: null,
+  }));
+}
+
+export interface BuildMergedSummaryOptions extends TimezoneOptions {
+  nowMs?: number;
+  staleThresholdMs?: number;
+  /** Optional provider group or providerId allow-list filter. */
+  filterProviders?: string[];
+  /** Number of days to emit in `dailyHistory` (default 30, max 371). */
+  historyDays?: number;
+  /** Optional stored hourly buckets (from D1/SQLite) used for timezone-aware `today` & `dailyHistory`. */
+  hourlyBuckets?: StoredHourlyBucketRecord[];
+  /** When true, strips USD cost numbers from the response (for public/hideCost embeds). */
+  hideCost?: boolean;
+  /** Adds `apiCostByGroup` to each day (the share card; only clients that know the key ask). */
+  costByGroup?: boolean;
+}
+
+export function buildDailyHistory(
+  hourlyBuckets: StoredHourlyBucketRecord[],
+  options: {
+    nowMs: number;
+    days: number;
+    timezone?: string;
+    tzOffsetMinutes?: number;
+    hideCost?: boolean;
+    costByGroup?: boolean;
+  },
+): DailyHistoryPoint[] {
+  const days = Math.max(1, Math.min(371, Math.round(options.days)));
+  const tzOpts: TimezoneOptions = {
+    timezone: options.timezone,
+    tzOffsetMinutes: options.tzOffsetMinutes,
+  };
+
+  // Deduplicate non-additive sources (e.g. api_key) across devices per (providerId, sourceType, hourStartMs)
+  const effectiveBuckets: StoredHourlyBucketRecord[] = [];
+  const nonAdditiveLatest = new Map<string, StoredHourlyBucketRecord>();
+
+  for (const rec of hourlyBuckets) {
+    if (isAdditiveAcrossDevices(rec.sourceType)) {
+      effectiveBuckets.push(rec);
+    } else {
+      const key = `${rec.providerId}::${rec.sourceType}::${rec.accountKey ?? ''}::${rec.bucket.hourStartMs}`;
+      const prev = nonAdditiveLatest.get(key);
+      if (!prev || rec.bucket.totalTokens >= prev.bucket.totalTokens) {
+        nonAdditiveLatest.set(key, rec);
+      }
+    }
+  }
+  effectiveBuckets.push(...nonAdditiveLatest.values());
+
+  // Build ordered date keys for the last `days` calendar days ending at local today
+  const todayStart = getLocalDayStartMs(options.nowMs, tzOpts);
+  const dateOrder: string[] = [];
+  const byDate = new Map<string, DailyHistoryPoint>();
+
+  for (let offset = days - 1; offset >= 0; offset -= 1) {
+    // Sample midday of each target day to stay resilient to 23h/25h DST days
+    const sampleMs = todayStart - offset * DAY_MS + 12 * HOUR_MS;
+    const key = formatLocalDateKey(sampleMs, tzOpts);
+    if (!byDate.has(key)) {
+      dateOrder.push(key);
+      byDate.set(key, {
+        date: key,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheTokens: 0,
+        totalTokens: 0,
+        billedCostUsd: 0,
+        apiEquivalentCostUsd: 0,
+      });
+    }
+  }
+
+  for (const { bucket, providerGroup } of effectiveBuckets) {
+    const key = formatLocalDateKey(bucket.hourStartMs, tzOpts);
+    const point = byDate.get(key);
+    if (!point) continue;
+    point.inputTokens += bucket.inputTokens;
+    point.outputTokens += bucket.outputTokens;
+    point.cacheTokens += bucket.cacheTokens ?? 0;
+    point.totalTokens += bucket.totalTokens;
+    if (bucket.totalTokens > 0) {
+      point.tokensByGroup ??= {};
+      point.tokensByGroup[providerGroup] =
+        (point.tokensByGroup[providerGroup] ?? 0) + bucket.totalTokens;
+    }
+    if (!options.hideCost && bucket.estimatedCostUsd !== null) {
+      if (bucket.costBasis === 'billed') {
+        point.billedCostUsd += bucket.estimatedCostUsd;
+      } else {
+        point.apiEquivalentCostUsd += bucket.estimatedCostUsd;
+        if (options.costByGroup) {
+          point.apiCostByGroup ??= {};
+          point.apiCostByGroup[providerGroup] = (point.apiCostByGroup[providerGroup] ?? 0) + bucket.estimatedCostUsd;
+        }
+      }
+    }
+  }
+
+  return dateOrder.map((key) => {
+    const p = byDate.get(key)!;
+    return {
+      ...p,
+      billedCostUsd: Number(p.billedCostUsd.toFixed(4)),
+      apiEquivalentCostUsd: Number(p.apiEquivalentCostUsd.toFixed(4)),
+      ...(p.apiCostByGroup
+        ? { apiCostByGroup: Object.fromEntries(Object.entries(p.apiCostByGroup).map(([g, usd]) => [g, Number(usd.toFixed(4))])) }
+        : {}),
+    };
+  });
+}
+
+/**
+ * Merges multi-device, multi-channel snapshots by `providerGroup` with deterministic policies:
+ * 1. Same `(deviceId, providerId, sourceType)` -> latest `updatedAt` overwrites.
+ * 2. Multi-device `cli`/`orca_plugin` token counts -> summed across devices.
+ * 3. Multi-device `api_key` token counts -> freshest device snapshot selected (avoids org double-count).
+ * 4. Shared subscription `windows` (e.g. `claude` web + `claude_code` CLI, or multi-device `codex`) ->
+ *    selects freshest window per `key` (preferring active non-expired over reset_elapsed, then latest `updatedAt`).
+ * 5. Preserves every contributing source in `sources[]` and evaluates `windowStatus` honestly.
+ */
+export function buildMergedWidgetSummary(
+  records: StoredDeviceSnapshot[],
+  options: BuildMergedSummaryOptions = {},
+): WidgetSummaryResponse {
+  const nowMs = options.nowMs ?? Date.now();
+  const staleThresholdMs = options.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
+  const tzCtx = resolveTimezoneContext(nowMs, options);
+  const historyDays = options.historyDays ?? 30;
+  const hideCost = options.hideCost ?? false;
+
+  // Step 0: a PC tool's log counts once, under one key (oneKeyPerLocalLog), and a service's PC logs
+  // share one card when any of them names no account (poolUnattributedLogs).
+  const once = oneKeyPerLocalLog(records, options.hourlyBuckets ?? []);
+  const oneKey = poolUnattributedLogs(once.records, once.buckets);
+  records = oneKey.records;
+  const hourlyBuckets = options.hourlyBuckets ? oneKey.buckets : undefined;
+
+  // Step 1: Deduplicate identical (deviceId, providerId, sourceType, account) keeping newest updatedAt
+  const dedupedByKey = new Map<string, StoredDeviceSnapshot>();
+  for (const record of records) {
+    const key = sourceKey(record.deviceId, record.snapshot.providerId, record.snapshot.sourceType, record.snapshot.accountKey);
+    const existing = dedupedByKey.get(key);
+    if (!existing || record.snapshot.updatedAt >= existing.snapshot.updatedAt) {
+      dedupedByKey.set(key, record);
+    }
+  }
+
+  const filterSet =
+    options.filterProviders && options.filterProviders.length > 0
+      ? new Set(options.filterProviders)
+      : null;
+
+  // Group records by resolved providerGroup, one card per account when sources name one
+  const grouped = new Map<string, StoredDeviceSnapshot[]>();
+  for (const record of dedupedByKey.values()) {
+    const group = resolveProviderGroup(record.snapshot.providerId, record.snapshot.providerGroup);
+    if (filterSet && !filterSet.has(group) && !filterSet.has(record.snapshot.providerId)) {
+      continue;
+    }
+    const cardKey = `${group}\n${record.snapshot.accountKey ?? ''}`;
+    const list = grouped.get(cardKey) ?? [];
+    list.push(record);
+    grouped.set(cardKey, list);
+  }
+
+  // Index hourly buckets per (deviceId, providerId, sourceType) and per group
+  const bucketIndexBySource = new Map<string, HourlyTokenBucket[]>();
+  const filteredBuckets: StoredHourlyBucketRecord[] = [];
+  const allInputBuckets: StoredHourlyBucketRecord[] = [];
+
+  if (hourlyBuckets && hourlyBuckets.length > 0) {
+    allInputBuckets.push(...hourlyBuckets);
+  } else {
+    // Fall back to inline hourlyBuckets attached to snapshots
+    for (const rec of dedupedByKey.values()) {
+      if (!rec.snapshot.hourlyBuckets?.length) continue;
+      const group = resolveProviderGroup(rec.snapshot.providerId, rec.snapshot.providerGroup);
+      for (const bucket of rec.snapshot.hourlyBuckets) {
+        allInputBuckets.push({
+          deviceId: rec.deviceId,
+          providerId: rec.snapshot.providerId,
+          providerGroup: group,
+          sourceType: rec.snapshot.sourceType,
+          ...(rec.snapshot.accountKey ? { accountKey: rec.snapshot.accountKey } : {}),
+          bucket,
+        });
+      }
+    }
+  }
+
+  for (const item of allInputBuckets) {
+    if (filterSet && !filterSet.has(item.providerGroup) && !filterSet.has(item.providerId)) {
+      continue;
+    }
+    filteredBuckets.push(item);
+    const key = sourceKey(item.deviceId, item.providerId, item.sourceType, item.accountKey);
+    const list = bucketIndexBySource.get(key) ?? [];
+    list.push(item.bucket);
+    bucketIndexBySource.set(key, list);
+  }
+
+  const providers: WidgetProviderView[] = [];
+
+  for (const items of grouped.values()) {
+    // Sort sources newest first
+    const sortedSources = [...items].sort((a, b) => b.snapshot.updatedAt - a.snapshot.updatedAt);
+    const head = sortedSources[0]!.snapshot;
+    const group = resolveProviderGroup(head.providerId, head.providerGroup);
+    const accountKey = head.accountKey;
+    const accountLabel = sortedSources.find((item) => item.snapshot.accountLabel)?.snapshot
+      .accountLabel;
+
+    // Build source details
+    const sourceDetails: ProviderSourceDetail[] = sortedSources.map((item) => {
+      const snap = item.snapshot;
+      const freshness = computeFreshness(snap.updatedAt, nowMs, staleThresholdMs);
+      const evalWindows = snap.windows.map((w) =>
+        evaluateUsageWindow(w, snap.updatedAt, nowMs, staleThresholdMs),
+      );
+      const srcKey = sourceKey(item.deviceId, snap.providerId, snap.sourceType, snap.accountKey);
+      const srcBuckets = bucketIndexBySource.get(srcKey);
+      let resolvedTokens = snap.tokens;
+      if (srcBuckets && srcBuckets.length > 0) {
+        resolvedTokens = computeTokensFromHourlyBuckets(
+          srcBuckets,
+          nowMs,
+          tzCtx.todayStartMs,
+        ).summaries;
+      }
+      if (hideCost) {
+        resolvedTokens = redactCostFromSummaries(resolvedTokens);
+      }
+
+      return {
+        deviceId: item.deviceId,
+        providerId: snap.providerId,
+        displayName: snap.displayName,
+        sourceType: snap.sourceType,
+        ...(snap.planLabel ? { planLabel: snap.planLabel } : {}),
+        updatedAt: snap.updatedAt,
+        isStale: freshness.isStale,
+        ageMs: freshness.ageMs,
+        windows: evalWindows,
+        ...(resolvedTokens ? { tokens: resolvedTokens } : {}),
+        ...(snap.balance ? { balance: snap.balance } : {}),
+      };
+    });
+
+    // Merge quota windows: for each window key, select the best window
+    // Policy: active > stale > reset_elapsed, then latest updatedAt, then source priority
+    const windowRank = (status: WindowStatus): number =>
+      status === 'active' ? 3 : status === 'stale' ? 2 : 1;
+
+    const chosenWindowsByKey = new Map<
+      string,
+      { evaluated: EvaluatedUsageWindow; updatedAt: number; priority: number }
+    >();
+
+    for (const detail of sourceDetails) {
+      const priority = SOURCE_WINDOW_PRIORITY[detail.sourceType] ?? 0;
+      for (const win of detail.windows) {
+        const prev = chosenWindowsByKey.get(win.key);
+        if (!prev) {
+          chosenWindowsByKey.set(win.key, {
+            evaluated: win,
+            updatedAt: detail.updatedAt,
+            priority,
+          });
+          continue;
+        }
+        const currRank = windowRank(win.windowStatus);
+        const prevRank = windowRank(prev.evaluated.windowStatus);
+        const isBetter =
+          currRank > prevRank ||
+          (currRank === prevRank && detail.updatedAt > prev.updatedAt) ||
+          (currRank === prevRank && detail.updatedAt === prev.updatedAt && priority > prev.priority);
+        if (isBetter) {
+          chosenWindowsByKey.set(win.key, {
+            evaluated: win,
+            updatedAt: detail.updatedAt,
+            priority,
+          });
+        }
+      }
+    }
+
+    const mergedWindows = [...chosenWindowsByKey.values()]
+      .map((entry) => entry.evaluated)
+      .sort((a, b) => {
+        const ia = WINDOW_ORDER.indexOf(windowRankKey(a.key));
+        const ib = WINDOW_ORDER.indexOf(windowRankKey(b.key));
+        if (ia !== -1 && ib !== -1) return ia - ib;
+        if (ia !== -1) return -1;
+        if (ib !== -1) return 1;
+        // Per-model limits: the service's own models first (Antigravity's Gemini), then by key.
+        return ownModelRank(group, a.label) - ownModelRank(group, b.label) || a.key.localeCompare(b.key);
+      });
+
+    // Merge tokens across sources respecting multi-device deduplication policy:
+    // - Additive sources (cli, orca_plugin): include every device's tokens
+    // - Non-additive sources (api_key, extension, mobile_webview): keep only freshest device per (providerId, sourceType)
+    const tokenSetsToMerge: TokenUsageSummary[][] = [];
+    const seenNonAdditiveTokenChannel = new Set<string>();
+    for (const detail of sourceDetails) {
+      if (!detail.tokens || detail.tokens.length === 0) continue;
+      if (isAdditiveAcrossDevices(detail.sourceType)) {
+        tokenSetsToMerge.push(detail.tokens);
+      } else {
+        const channelKey = `${detail.providerId}::${detail.sourceType}`;
+        if (!seenNonAdditiveTokenChannel.has(channelKey)) {
+          seenNonAdditiveTokenChannel.add(channelKey);
+          tokenSetsToMerge.push(detail.tokens);
+        }
+      }
+    }
+
+    const mergedTokenData =
+      tokenSetsToMerge.length > 0 ? mergeTokenSummariesList(tokenSetsToMerge) : null;
+
+    // Pick newest plan label & balance (preferring non-API subscription plan labels over generic 'API')
+    const subscriptionPlanSource = sourceDetails.find(
+      (s) => s.planLabel && s.sourceType !== 'api_key',
+    );
+    const anyPlanSource = sourceDetails.find((s) => s.planLabel);
+    const planLabel = subscriptionPlanSource?.planLabel ?? anyPlanSource?.planLabel;
+
+    const balanceSource = sourceDetails.find((s) => s.balance !== undefined);
+    const balance: BalanceInfo | undefined = balanceSource?.balance;
+
+    const newestSource = sourceDetails[0]!;
+    const groupUpdatedAt = newestSource.updatedAt;
+    const groupFreshness = computeFreshness(groupUpdatedAt, nowMs, staleThresholdMs);
+    const primaryWindow = selectPrimaryWindow(mergedWindows, {
+      snapshotUpdatedAt: groupUpdatedAt,
+      nowMs,
+      staleThresholdMs,
+    });
+
+    const primarySource =
+      sourceDetails.find((s) => s.windows.length > 0) ?? newestSource;
+
+    const cardWindowStatus: WindowStatus | null = primaryWindow
+      ? primaryWindow.windowStatus
+      : groupFreshness.isStale
+        ? 'stale'
+        : null;
+
+    const finalTokens = mergedTokenData
+      ? hideCost
+        ? redactCostFromSummaries(mergedTokenData.summaries)
+        : mergedTokenData.summaries
+      : undefined;
+
+    const finalCostBreakdown =
+      mergedTokenData && !hideCost ? mergedTokenData.costBreakdown : undefined;
+
+    providers.push({
+      providerId: group,
+      providerGroup: group,
+      ...(accountKey ? { accountKey } : {}),
+      // A label without a key is the default account renamed from the dashboard.
+      ...(accountLabel ? { accountLabel } : {}),
+      displayName: chooseMergedDisplayName(group, sortedSources),
+      sourceType: primarySource.sourceType,
+      ...(planLabel ? { planLabel } : {}),
+      windows: mergedWindows,
+      ...(finalTokens ? { tokens: finalTokens } : {}),
+      ...(finalCostBreakdown ? { costBreakdown: finalCostBreakdown } : {}),
+      ...(balance ? { balance } : {}),
+      updatedAt: groupUpdatedAt,
+      isStale: groupFreshness.isStale,
+      ageMs: groupFreshness.ageMs,
+      windowStatus: cardWindowStatus,
+      primaryWindow,
+      sources: sourceDetails,
+    });
+  }
+
+  // Deterministic card ordering: claude, chatgpt, antigravity, gemini, grok, then alphabetical
+  providers.sort((a, b) => {
+    const ia = PROVIDER_GROUP_ORDER.indexOf(a.providerGroup);
+    const ib = PROVIDER_GROUP_ORDER.indexOf(b.providerGroup);
+    if (ia !== ib) {
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+    }
+    // Accounts of one service in alias order: keys can be hashes that mean nothing to a person.
+    return (
+      a.providerGroup.localeCompare(b.providerGroup) ||
+      (a.accountLabel ?? a.accountKey ?? '').localeCompare(b.accountLabel ?? b.accountKey ?? '', 'ko') ||
+      (a.accountKey ?? '').localeCompare(b.accountKey ?? '')
+    );
+  });
+
+  const staleCount = providers.filter((p) => p.isStale).length;
+  const resetElapsedCount = providers.filter((p) => p.windowStatus === 'reset_elapsed').length;
+  const activeCount = providers.length - staleCount;
+
+  // Global totals across merged provider cards
+  const globalPeriodAcc = new Map<
+    TokenUsagePeriod,
+    {
+      inputTokens: number;
+      outputTokens: number;
+      cacheTokens: number;
+      totalTokens: number;
+      billedUsd: number;
+      apiEquivalentUsd: number;
+      hasCost: boolean;
+    }
+  >();
+
+  for (const period of TOKEN_PERIODS) {
+    globalPeriodAcc.set(period, {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheTokens: 0,
+      totalTokens: 0,
+      billedUsd: 0,
+      apiEquivalentUsd: 0,
+      hasCost: false,
+    });
+  }
+
+  for (const provider of providers) {
+    for (const t of provider.tokens ?? []) {
+      const acc = globalPeriodAcc.get(t.period);
+      if (!acc) continue;
+      acc.inputTokens += t.inputTokens;
+      acc.outputTokens += t.outputTokens;
+      acc.cacheTokens += t.cacheTokens ?? 0;
+      acc.totalTokens += t.totalTokens;
+    }
+    if (!hideCost) {
+      if (provider.costBreakdown) {
+        for (const cb of provider.costBreakdown) {
+          const acc = globalPeriodAcc.get(cb.period);
+          if (!acc) continue;
+          if (cb.billedUsd > 0 || cb.apiEquivalentUsd > 0) {
+            acc.billedUsd += cb.billedUsd;
+            acc.apiEquivalentUsd += cb.apiEquivalentUsd;
+            acc.hasCost = true;
+          }
+        }
+      } else {
+        for (const t of provider.tokens ?? []) {
+          const acc = globalPeriodAcc.get(t.period);
+          if (!acc || t.estimatedCostUsd === null) continue;
+          if (t.costBasis === 'billed') {
+            acc.billedUsd += t.estimatedCostUsd;
+          } else {
+            acc.apiEquivalentUsd += t.estimatedCostUsd;
+          }
+          acc.hasCost = true;
+        }
+      }
+    }
+  }
+
+  const tokensByPeriod: TokenUsageSummary[] = TOKEN_PERIODS.map((period) => {
+    const acc = globalPeriodAcc.get(period)!;
+    const costSum = acc.billedUsd + acc.apiEquivalentUsd;
+    const costBasis: CostBasis =
+      acc.billedUsd > 0 && acc.apiEquivalentUsd === 0 ? 'billed' : 'api_equivalent';
+    const summary: TokenUsageSummary = {
+      period,
+      inputTokens: acc.inputTokens,
+      outputTokens: acc.outputTokens,
+      totalTokens: acc.totalTokens,
+      estimatedCostUsd: !hideCost && acc.hasCost ? Number(costSum.toFixed(4)) : null,
+      costBasis,
+    };
+    if (acc.cacheTokens > 0) {
+      summary.cacheTokens = acc.cacheTokens;
+    }
+    return summary;
+  });
+
+  const costByPeriod: PeriodCostBreakdown[] = TOKEN_PERIODS.map((period) => {
+    const acc = globalPeriodAcc.get(period)!;
+    return {
+      period,
+      billedUsd: hideCost ? 0 : Number(acc.billedUsd.toFixed(4)),
+      apiEquivalentUsd: hideCost ? 0 : Number(acc.apiEquivalentUsd.toFixed(4)),
+    };
+  });
+
+  const dailyHistory = buildDailyHistory(filteredBuckets, {
+    nowMs,
+    days: historyDays,
+    timezone: options.timezone,
+    tzOffsetMinutes: tzCtx.tzOffsetMinutes,
+    hideCost,
+    costByGroup: options.costByGroup,
+  });
+
+  return {
+    schemaVersion: '1.1',
+    generatedAt: Math.round(nowMs),
+    staleThresholdMs,
+    timezone: tzCtx.timezone,
+    tzOffsetMinutes: tzCtx.tzOffsetMinutes,
+    todayStartMs: tzCtx.todayStartMs,
+    totals: {
+      providerCount: providers.length,
+      activeCount,
+      staleCount,
+      resetElapsedCount,
+      tokensByPeriod,
+      costByPeriod,
+    },
+    providers,
+    dailyHistory,
+  };
+}
+
+/**
+ * The two limits every quota card shows side by side, always in this order, so cards compare:
+ * the 5-hour session and the week (the month for plans that have no weekly limit). A service
+ * that has not opened a window yet gets `null` there, shown as a dash rather than a made-up 0%.
+ */
+export function quotaColumns(
+  view: Pick<WidgetProviderView, 'windows'>,
+): [EvaluatedUsageWindow | null, EvaluatedUsageWindow | null] {
+  const find = (key: string) => view.windows.find((w) => w.key === key) ?? null;
+  // A service whose rolling window is not five hours (Grok's 2 hours) reports `session_<n>h`.
+  const session = find('session_5h') ?? view.windows.find((w) => SESSION_KEY.test(w.key)) ?? null;
+  return [session, find('weekly_7d') ?? find('monthly_30d')];
+}
+
+/**
+ * The per-model limits a card has room for (`Fable 7d`, `Astra 5h`, whatever ships next): every
+ * window besides the 5 hours and the week (month), the `max` with the least left kept in the order
+ * received, each with its on-screen name (`Fable`), and how many did not fit.
+ */
+export function cardModelLimits(
+  view: Pick<WidgetProviderView, 'windows'>,
+  max = 4,
+): { kept: Array<{ win: EvaluatedUsageWindow; name: string }>; more: number } {
+  const standard = quotaColumns(view).map((w) => w?.key);
+  const extras = view.windows.filter((w) => !standard.includes(w.key));
+  const labels = extras.map((w) => w.label);
+  const keep = new Set([...extras].sort((a, b) => a.remainingPercent - b.remainingPercent).slice(0, max).map((w) => w.key));
+  const kept = extras.filter((w) => keep.has(w.key)).map((win) => ({ win, name: modelLimitName(win.label, labels) }));
+  return { kept, more: extras.length - kept.length };
+}
+
+/** Which limit a quota card or widget row speaks for. Every card follows the same one. */
+export type QuotaBasis = 'session' | 'week';
+
+/**
+ * The one window a card shows for `basis`: the 5-hour session, or the week (the month on plans
+ * without a weekly limit). `null` when that window has not opened yet: cards then show a dash
+ * instead of borrowing another window, which is what made cards incomparable.
+ */
+export function quotaWindow(
+  view: Pick<WidgetProviderView, 'windows'>,
+  basis: QuotaBasis = 'session',
+): EvaluatedUsageWindow | null {
+  const [session, week] = quotaColumns(view);
+  return basis === 'session' ? session : week;
+}
+
+/**
+ * Plans that have no 5-hour limit at all: Claude Max 20x (collectors before build 2 called it
+ * "Ultra", and stored snapshots still say so); Pro and Max keep theirs. An account that is not
+ * verified yet still reports a 5-hour window, and a reported window always wins over this list.
+ */
+export function planHasNoSessionLimit(view: Pick<WidgetProviderView, 'providerGroup' | 'planLabel'>): boolean {
+  return view.providerGroup === 'claude' && /^(ultra|max 20x)$/i.test(view.planLabel ?? '');
+}
+
+/** Grok has one rolling window (2 hours) per mode and nothing weekly: the week basis is no limit, never 0%. */
+export function planHasNoWeekLimit(view: Pick<WidgetProviderView, 'providerGroup'>): boolean {
+  return view.providerGroup === 'grok';
+}
+
+/** What a card shows for one limit: a reading, a window that has not started (0%), or no such limit. */
+export type QuotaReading =
+  | { kind: 'window'; win: EvaluatedUsageWindow }
+  | { kind: 'not_started' }
+  | { kind: 'no_limit' };
+
+/**
+ * The data decides first; the plan only explains a missing window. Missing on a plan that has
+ * the limit means nothing is open yet, which is a true 0%. Missing on a plan without it means
+ * there is no limit, which must never be shown as 0%.
+ */
+export function readQuota(
+  view: Pick<WidgetProviderView, 'windows' | 'providerGroup' | 'planLabel'>,
+  basis: QuotaBasis = 'session',
+): QuotaReading {
+  const win = quotaWindow(view, basis);
+  if (win) return { kind: 'window', win };
+  const none = basis === 'session' ? planHasNoSessionLimit(view) : planHasNoWeekLimit(view);
+  return none ? { kind: 'no_limit' } : { kind: 'not_started' };
+}
+
+/** Stable identity of a card: its service plus, when it has one, the account. */
+export function providerViewKey(view: Pick<WidgetProviderView, 'providerGroup' | 'accountKey'>): string {
+  return view.accountKey ? `${view.providerGroup}:${view.accountKey}` : view.providerGroup;
+}
+
+/**
+ * One alert per limit (docs/design/push 5장): the server's push uses it as its collapse id (iOS)
+ * and tag (Android) and the phone as its reset alert's id, so each new alert takes the last one's
+ * place. A short hash, since APNs allows 64 bytes and account keys can be long.
+ */
+export function limitAlertId(viewKey: string, windowKey: string): string {
+  let h = 0x811c9dc5;
+  for (const ch of `${viewKey}\n${windowKey}`) h = Math.imul(h ^ ch.codePointAt(0)!, 0x01000193) >>> 0;
+  return `limit-${h.toString(16).padStart(8, '0')}`;
+}
+
+/**
+ * The account alias to show beside the brand name. A lone account needs no label; it appears
+ * only when the same service is on screen more than once.
+ */
+/** The dashboard's service order; services it does not name follow, alphabetically. */
+export const PROVIDER_GROUP_ORDER: readonly string[] = ['claude', 'chatgpt', 'antigravity', 'gemini', 'grok'];
+
+export function visibleAccountLabel(
+  view: WidgetProviderView,
+  all: readonly WidgetProviderView[],
+): string | undefined {
+  return all.filter((v) => v.providerGroup === view.providerGroup).length > 1
+    ? view.accountLabel
+    : undefined;
+}
+
+export interface BuildWidgetSummaryOptions extends TimezoneOptions {
+  nowMs?: number;
+  staleThresholdMs?: number;
+  hideCost?: boolean;
+}
+
+/**
+ * Convenience wrapper for flat ProviderSnapshot[] arrays (preserves Phase 0 call sites
+ * while using the full v1.1 providerGroup merge & windowStatus evaluator).
+ */
+export function buildWidgetSummary(
+  snapshots: ProviderSnapshot[],
+  options: BuildWidgetSummaryOptions = {},
+): WidgetSummaryResponse {
+  const records: StoredDeviceSnapshot[] = snapshots.map((snapshot, idx) => ({
+    deviceId: `local-${idx + 1}`,
+    snapshot,
+  }));
+  return buildMergedWidgetSummary(records, options);
+}

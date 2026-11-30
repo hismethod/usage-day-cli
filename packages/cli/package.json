@@ -1,0 +1,31 @@
+{
+  "name": "@ai-usage-widget/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "ai-usage": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "@ai-usage-widget/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js && node scripts/bundle.mjs",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "start": "node dist/cli.js",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@ai-usage-widget/collectors-local": "workspace:*",
+    "@ai-usage-widget/core": "workspace:*"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2"
+  }
+}
