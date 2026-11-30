@@ -40,11 +40,8 @@ export const APP_MARK = {
 /** The Mac app, always the newest (packages/mac/scripts/release.sh puts it there). */
 export const MAC_APP_DOWNLOAD_URL = 'https://download.usage.day/mac/Usage.day.dmg';
 
-/**
- * The Windows app (docs/design/windows/tech-plan.md), null until it is out. Set, the first-run
- * screen on Windows leads with it like the Mac's, and the PowerShell line folds under it.
- */
-export const WINDOWS_APP_DOWNLOAD_URL: string | null = null;
+// The Windows app's address is not here: the `windows-app` switch on /admin turns it on and the
+// server's WINDOWS_APP_URL var says where (`GET /v1/features`), so it opens without a release.
 
 /** `https://usage.day/u/<handle>.svg`: the README widget address of a public profile. */
 export function publicWidgetSvgUrl(origin: string, handle: string, theme?: 'light' | 'dark'): string {

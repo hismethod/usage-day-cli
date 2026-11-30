@@ -32,6 +32,8 @@ export const WIDGET_SNAPSHOT_KEY = 'aiu.widget.snapshot.v1';
  * The web's share links leave it out: it is the widgets' own, not a link anyone shares.
  */
 export const WIDGET_TOKEN_LABEL = 'Home screen widgets';
+/** The same token made for the Mac and Windows apps: their reads are counted apart from the phone's widgets. */
+export const DESKTOP_WIDGET_TOKEN_LABEL = 'Desktop widgets';
 
 export interface WidgetQuotaItem {
   /** `providerViewKey`: the service plus, when there are several, the account. */
