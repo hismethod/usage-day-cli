@@ -37,6 +37,9 @@ export const APP_MARK = {
   usedOpacity: 0.3,
 } as const;
 
+/** The Mac app, always the newest (packages/mac/scripts/release.sh puts it there). */
+export const MAC_APP_DOWNLOAD_URL = 'https://download.usage.day/mac/Usage.day.dmg';
+
 /** `https://usage.day/u/<handle>.svg`: the README widget address of a public profile. */
 export function publicWidgetSvgUrl(origin: string, handle: string, theme?: 'light' | 'dark'): string {
   const base = `${origin.replace(/\/+$/, '')}/u/${encodeURIComponent(handle)}.svg`;
