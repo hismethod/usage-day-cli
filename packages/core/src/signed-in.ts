@@ -4,6 +4,8 @@ import { maskEmail } from './privacy.js';
 /** The ways into an account the app and the site offer. */
 export type SignInMethod = 'github' | 'google' | 'apple';
 const METHODS: readonly SignInMethod[] = ['github', 'google', 'apple'];
+/** The sign-in buttons the site shows when Clerk is set up (enabled in the Clerk dashboard); the front page is drawn ahead with these. */
+export const CLERK_SIGN_IN_PROVIDERS = ['github', 'google'] as const;
 
 /** Who is signed in, as a screen names it: never the whole email address. */
 export interface SignedInProfile {
