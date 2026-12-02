@@ -15,9 +15,17 @@ export const PLAN_CHECK_RULES = {
   shortSessionDays: 8,
   /** Spare: every week, scaled to the plan below, stays under this. */
   spareUnderPercent: 80,
-  /** Fewer days of records than this: too early to say. */
-  minDays: 14,
+  /**
+   * Before four weeks are in, the last seven days say short at once when the weekly limit reached
+   * `hitPercent` on one of them, or the 5-hour limit on this many.
+   */
+  recentSessionDays: 3,
+  /** Days with a record before a 'so far' verdict: seven days hold one whole weekly limit cycle. */
+  provisionalDays: 7,
+  /** The verdict is final once records go back this many weeks, every one of them has one… */
   weeks: 4,
+  /** …and this many days have one: a reading or two a week is a lower bound, too thin to call final. */
+  finalDays: 14,
 } as const;
 
 export interface PlanTier {
@@ -95,6 +103,8 @@ export interface PlanCheckInput {
   since?: string | null;
   /** Last month's API-equivalent USD for this account's service, when it is this account's alone. */
   apiUsdLastMonth?: number | null;
+  /** The weekly limit's use right now (the live reading), shown while it is too early for a verdict. */
+  now?: number | null;
 }
 
 export interface PlanCheck {
@@ -115,6 +125,14 @@ export interface PlanCheck {
   sessionSpan: number;
   /** Days since the first record, today counted. */
   recordDays: number;
+  /** Days in the four weeks with a record of either limit: a day without one is unknown, not unused. */
+  recordedDays: number;
+  /** A verdict from fewer than four full weeks ('so far'); false once final, and for early or none. */
+  provisional: boolean;
+  /** Why a provisional verdict is short already: the last seven days reached the weekly or the 5-hour limit. */
+  signal?: { weekly: true } | { sessionDays: number };
+  /** The weekly limit's use right now, when known. */
+  now?: number;
   /** The highest use as it would read on the plan below (name multiples), rounded. */
   downPeak?: number;
   /** What the plan below costs less, per month. */
@@ -149,15 +167,44 @@ export function checkPlan(input: PlanCheckInput): PlanCheck {
     .reduce((a, b) => Math.min(a, b), Number.POSITIVE_INFINITY);
   const recordDays = Number.isFinite(firstEver) ? Math.round((today - firstEver) / DAY) + 1 : 0;
 
+  const recordedDays = new Set([...weekly, ...session].map(([d]) => d)).size;
+  const final = recordDays >= R.weeks * 7 && seen.length === R.weeks && recordedDays >= R.finalDays;
+  // The last seven days, for a short that cannot wait four weeks. Days without a record count for nothing.
+  const recent = (days: LimitDay[]) => days.filter(([d]) => dayMs(d) > today - 7 * DAY).map(([, v]) => v);
+  const recentSessionDays = recent(session).filter((v) => v >= R.hitPercent).length;
+  const signal = recent(weekly).some((v) => v >= R.hitPercent)
+    ? ({ weekly: true } as const)
+    : recentSessionDays >= R.recentSessionDays
+      ? { sessionDays: recentSessionDays }
+      : undefined;
+
   const found = planTier(input.group, input.planLabel);
-  const base = { plan: found?.tier.name ?? input.planLabel ?? null, tier: found?.tier ?? null, bars, peak, shortWeeks, weeksWithData: seen.length, hitDays, sessionSpan, recordDays };
+  const now = input.now ?? null;
+  const base = {
+    plan: found?.tier.name ?? input.planLabel ?? null,
+    tier: found?.tier ?? null,
+    bars,
+    peak,
+    shortWeeks,
+    weeksWithData: seen.length,
+    hitDays,
+    sessionSpan,
+    recordDays,
+    recordedDays,
+    provisional: false,
+    ...(now !== null ? { now } : {}),
+  };
   const price = found?.tier.usd ?? null;
   const times = price && input.apiUsdLastMonth && input.apiUsdLastMonth > 0 ? Math.round((input.apiUsdLastMonth / price) * 10) / 10 : undefined;
   if (!found) return { verdict: null, ...base };
   const { tier, up, down } = found;
-  const near = { ...(up ? { up } : {}), ...(down ? { down } : {}) };
-  if (recordDays < R.minDays) return { verdict: 'early', ...base, ...near };
+  const near = { ...(up ? { up } : {}), ...(down ? { down } : {}), provisional: !final };
+  // Bars and hit days only count days with a record, so they are lower bounds: short on them is safe early.
   if (shortWeeks >= R.shortWeeks || (hitDays ?? 0) >= R.shortSessionDays) return { verdict: 'short', ...base, ...near };
+  if (!final && signal) return { verdict: 'short', ...base, ...near, signal };
+  // No guess from this week's pace: two days of use say little about the weekend, and a wrong short
+  // would point at a dearer plan. Until seven days are in, the number now and nothing more.
+  if (!final && recordedDays < R.provisionalDays) return { verdict: 'early', ...base, ...near, provisional: false };
   // Name multiples: tighter than measured, so a wrong answer says "go down" less often (rank-plan 3장).
   if (down && tier.weekly && down.weekly && peak !== null && !hitDays) {
     const downPeak = Math.round((peak * tier.weekly) / down.weekly);
@@ -198,6 +245,8 @@ export interface PlanCheckWords {
   /** The plan's price, `월 $100`; null when unknown. */
   price: string | null;
   rows: Array<[string, string]>;
+  /** Under the rows, quieter: a provisional verdict says when it becomes final. */
+  note: string | null;
 }
 
 export function planCheckWords(c: PlanCheck, lang: 'ko' | 'en'): PlanCheckWords {
@@ -207,45 +256,68 @@ export function planCheckWords(c: PlanCheck, lang: 'ko' | 'en'): PlanCheckWords 
   const monthly = (t: PlanTier) =>
     t.usd !== null ? (ko ? `월 ${usd(t.usd)}` : `${usd(t.usd)}/mo`) : t.fromUsd ? (ko ? `월 ${usd(t.fromUsd)}부터` : `from ${usd(t.fromUsd)}/mo`) : '';
   const price = c.tier && c.tier.usd !== null ? monthly(c.tier) : null;
-  const peakLine = c.peak === null ? (ko ? '아직 주간 한도 기록이 없어요' : 'No weekly limit record yet') : ko ? `지난 4주, 주간 한도 최고 ${Math.round(c.peak)}%` : `Last 4 weeks, weekly limit peak ${Math.round(c.peak)}%`;
-  // `0일` over a few days of records would read as four weeks without one.
-  const hitRow: Array<[string, string]> = c.hitDays === null || c.sessionSpan < R.minDays ? [] : [[ko ? '5시간 한도에 닿은 날' : 'Days at the 5-hour limit', ko ? `${c.hitDays}일` : `${c.hitDays}`]];
+  // A provisional verdict names the days it read instead of four weeks it does not have.
+  const span = c.provisional ? (ko ? `기록 ${c.recordedDays}일` : `${c.recordedDays} days of records`) : ko ? '지난 4주' : 'Last 4 weeks';
+  const peakLine = c.peak === null ? (ko ? '아직 주간 한도 기록이 없어요' : 'No weekly limit record yet') : ko ? `${span}, 주간 한도 최고 ${Math.round(c.peak)}%` : `${span}, weekly limit peak ${Math.round(c.peak)}%`;
+  // `0일` over a few days of records would read as weeks without one.
+  const hitRow: Array<[string, string]> = c.hitDays === null || c.sessionSpan < R.provisionalDays ? [] : [[ko ? '5시간 한도에 닿은 날' : 'Days at the 5-hour limit', ko ? `${c.hitDays}일` : `${c.hitDays}`]];
+  // shortcut: temporary words until item 102's Korean·English term table lands; swap them there.
+  const soFar = (koTitle: string, enTitle: string) => (c.provisional ? (ko ? `지금까지는 ${koTitle}` : `So far, ${enTitle}`) : ko ? koTitle : enTitle);
+  const note = c.provisional ? (ko ? '4주 치가 쌓이면 확정해요.' : 'Final after four weeks of records.') : null;
   switch (c.verdict) {
     case 'early': {
-      const left = c.recordDays === 0 ? (ko ? '아직 한도 기록이 없어요.' : 'No limit record yet.') : ko ? `기록 ${c.recordDays}일째예요.` : `Day ${c.recordDays} of records.`;
-      return { title: ko ? '아직 일러요' : 'Too early to tell', sub: `${left} ${ko ? '2주 치가 쌓이면 알려 드려요.' : 'We’ll tell you after two weeks.'}`, price, rows: [] };
+      const left = R.provisionalDays - c.recordedDays;
+      const lead = c.recordedDays === 0 ? (ko ? '아직 한도 기록이 없어요.' : 'No limit record yet.') : ko ? `기록 ${c.recordedDays}일째예요.` : `Day ${c.recordedDays} of records.`;
+      return {
+        title: c.now !== undefined ? (ko ? `이번 주 한도 ${Math.round(c.now)}% 썼어요` : `${Math.round(c.now)}% of this week’s limit used`) : ko ? '아직 일러요' : 'Too early to tell',
+        sub: `${lead} ${ko ? `${left}일 뒤 알려 드려요.` : `We’ll tell you in ${left} day${left === 1 ? '' : 's'}.`}`,
+        price,
+        rows: [],
+        note: null,
+      };
     }
     case 'short':
       return {
-        title: ko ? `${iGa(plan)} 모자라요` : `${plan} is not enough`,
+        title: soFar(`${iGa(plan)} 모자라요`, `${plan} is not enough`),
         sub:
           c.shortWeeks >= R.shortWeeks
             ? ko
               ? `${c.weeksWithData}주 가운데 ${c.shortWeeks}주, 주간 한도 ${R.shortWeekPercent}% 넘음`
               : `${c.shortWeeks} of ${c.weeksWithData} weeks over ${R.shortWeekPercent}% of the weekly limit`
-            : peakLine,
+            : c.signal && 'weekly' in c.signal
+              ? ko
+                ? '지난 7일, 주간 한도에 닿음'
+                : 'Weekly limit reached in the last 7 days'
+              : c.signal
+                ? ko
+                  ? `지난 7일 가운데 ${c.signal.sessionDays}일, 5시간 한도에 닿음`
+                  : `5-hour limit reached on ${c.signal.sessionDays} of the last 7 days`
+                : peakLine,
         price,
         rows: [...hitRow, ...(c.up ? [[ko ? `한 단계 위 ${c.up.name}` : `One up: ${c.up.name}`, monthly(c.up)] as [string, string]] : [])],
+        note,
       };
     case 'spare':
       return {
-        title: ko ? `${iGa(plan)} 남아요` : `${plan} is more than enough`,
+        title: soFar(`${iGa(plan)} 남아요`, `${plan} is more than enough`),
         sub: peakLine,
         price,
         rows: [
           ...(c.down && c.downPeak !== undefined ? [[ko ? `${yeotdamyeon(c.down.name)} 최고` : `Peak on ${c.down.name}`, `${c.downPeak}%`] as [string, string]] : []),
           ...(c.down && c.saveUsd ? [[ko ? `${ro(c.down.name)} 내리면` : `On ${c.down.name}`, ko ? `월 ${usd(c.saveUsd)} 덜 내요` : `${usd(c.saveUsd)}/mo less`] as [string, string]] : []),
         ],
+        note,
       };
     case 'fits':
       return {
-        title: ko ? `${iGa(plan)} 맞아요` : `${plan} fits`,
+        title: soFar(`${iGa(plan)} 맞아요`, `${plan} fits`),
         sub: peakLine,
         price,
         rows: [...hitRow, ...(c.times ? [[ko ? '지난달 쓴 양' : 'Last month', ko ? `구독료의 ${c.times}배` : `${c.times}× the subscription`] as [string, string]] : [])],
+        note,
       };
     default:
-      return { title: null, sub: peakLine, price, rows: hitRow };
+      return { title: null, sub: peakLine, price, rows: hitRow, note: null };
   }
 }
 
@@ -275,7 +347,15 @@ export interface PlanCheckAccount {
  * account.
  */
 export function planChecks(
-  providers: ReadonlyArray<{ providerGroup: string; accountKey?: string | undefined; accountLabel?: string | undefined; displayName: string; planLabel?: string | undefined }>,
+  providers: ReadonlyArray<{
+    providerGroup: string;
+    accountKey?: string | undefined;
+    accountLabel?: string | undefined;
+    displayName: string;
+    planLabel?: string | undefined;
+    updatedAt?: number;
+    windows?: ReadonlyArray<{ key: string; usedPercent: number; windowStatus?: string }>;
+  }>,
   answer: PlanCheckResponse,
 ): PlanCheckAccount[] {
   const accounts = new Map<string, Omit<PlanCheckAccount, 'check'>>();
@@ -289,6 +369,13 @@ export function planChecks(
       ...(p.accountLabel ? { accountLabel: p.accountLabel } : {}),
       planLabel: p.planLabel,
     });
+  }
+  // The weekly limit now, from the freshest card of each account whose week has not reset since.
+  const nowByAccount = new Map<string, { at: number; used: number }>();
+  for (const p of providers) {
+    const w = p.windows?.find((x) => x.key === 'weekly_7d' && x.windowStatus === 'active');
+    const key = `${p.providerGroup}\n${p.accountKey ?? 'default'}`;
+    if (w && (p.updatedAt ?? 0) >= (nowByAccount.get(key)?.at ?? -1)) nowByAccount.set(key, { at: p.updatedAt ?? 0, used: w.usedPercent });
   }
   const perGroup = new Map<string, number>();
   for (const a of accounts.values()) perGroup.set(a.group, (perGroup.get(a.group) ?? 0) + 1);
@@ -304,6 +391,7 @@ export function planChecks(
         today: answer.today,
         since: l?.since ?? null,
         apiUsdLastMonth: perGroup.get(a.group) === 1 ? (answer.apiUsdByGroup[a.group] ?? null) : null,
+        now: nowByAccount.get(`${a.group}\n${a.accountKey}`)?.used ?? null,
       });
       return { ...a, check };
     })
