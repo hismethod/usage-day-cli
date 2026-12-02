@@ -1,0 +1,307 @@
+/**
+ * 내 구독 점검 (docs/design/rank-plan 3장): one verdict per subscribed account from its last four weeks
+ * of limit records, in the same words on the web and the phone. The subject is always the limit and
+ * the plan, never what the person did (rank-plan 3장 '말').
+ */
+
+/** First guesses (rank-plan 7장), all in one place to tune once real records pile up. */
+export const PLAN_CHECK_RULES = {
+  /** A week is short when its highest weekly use reached this… */
+  shortWeekPercent: 95,
+  /** …and this many short weeks out of four make the plan short. */
+  shortWeeks: 2,
+  /** A day hit the 5-hour limit when its highest use reached this; this many such days make the plan short. */
+  hitPercent: 100,
+  shortSessionDays: 8,
+  /** Spare: every week, scaled to the plan below, stays under this. */
+  spareUnderPercent: 80,
+  /** Fewer days of records than this: too early to say. */
+  minDays: 14,
+  weeks: 4,
+} as const;
+
+export interface PlanTier {
+  /** The plan's own name, as the maker writes it. */
+  name: string;
+  /** The plan label as the collectors and the phone write it (`snapshots.plan_label`). */
+  match: RegExp;
+  /** Monthly list price in USD; null when the label does not say which of several prices it is. */
+  usd: number | null;
+  /** The lowest of those prices, said as `월 $100부터`. */
+  fromUsd?: number;
+  /** Weekly limit as a multiple of the family's base plan; null when the maker does not say. */
+  weekly: number | null;
+}
+
+/**
+ * Each maker's plans, cheapest first. A hand-kept table: names and prices change (rank-plan 7장).
+ *
+ * - Claude: https://claude.com/pricing, read 2026-12-02. Pro $20, Max $100 (5x Pro every 5 hours and
+ *   every week), Ultra $200 (10x Pro every week, no 5-hour limit for verified accounts). The $200 plan
+ *   was Max 20x; the collectors still name old logins `Max 20x` (rate_limit_tier max_20x).
+ * - ChatGPT: https://chatgpt.com/pricing and https://help.openai.com/en/articles/9793128 (About
+ *   ChatGPT Pro tiers), read 2026-12-02. Plus $20; Pro 100, Pro 200 and Pro 500 ($100, $200, $500).
+ *   The plan label is only `Pro`, and no page says how many times Plus each limit is.
+ * - Google: https://gemini.google/subscriptions, read 2026-12-02. AI Plus $4.99, AI Pro $19.99,
+ *   AI Ultra 5x $99.99 and Ultra 20x $199.99 (5x and 20x AI Pro's limits).
+ * - xAI (https://grok.com/plans, 2026-12-02: Plus, Premium 4x, Super 15x, Ultra 50x Plus, priced in
+ *   won there) is not here: Grok's limits are 2-hour windows, nothing a week of records can judge.
+ */
+export const PLAN_LADDERS: Record<string, readonly PlanTier[]> = {
+  claude: [
+    { name: 'Pro', match: /^pro$/i, usd: 20, weekly: 1 },
+    { name: 'Max', match: /^max( 5x)?$/i, usd: 100, weekly: 5 },
+    { name: 'Ultra', match: /^(ultra|max 20x)$/i, usd: 200, weekly: 10 },
+  ],
+  chatgpt: [
+    { name: 'Plus', match: /^plus$/i, usd: 20, weekly: null },
+    { name: 'Pro', match: /^pro$/i, usd: null, fromUsd: 100, weekly: null },
+  ],
+  google: [
+    { name: 'AI Plus', match: /^(google )?(ai )?plus$/i, usd: 4.99, weekly: null },
+    { name: 'AI Pro', match: /^(google )?(ai )?pro$/i, usd: 19.99, weekly: 1 },
+    { name: 'AI Ultra 5x', match: /^(google )?(ai )?ultra 5x$/i, usd: 99.99, weekly: 5 },
+    // shortcut: a plain `Ultra` label is taken for Ultra 20x (the old single Ultra's successor); split it once a collector says which.
+    { name: 'AI Ultra 20x', match: /^(google )?(ai )?ultra( 20x)?$/i, usd: 199.99, weekly: 20 },
+  ],
+};
+
+/** Gemini and Antigravity are one Google subscription. */
+export const planFamily = (group: string): string => (group === 'gemini' || group === 'antigravity' ? 'google' : group);
+
+/** The plan in the table for this label, with its neighbours. */
+export function planTier(group: string, label: string | undefined): { tier: PlanTier; up?: PlanTier; down?: PlanTier } | null {
+  const ladder = PLAN_LADDERS[planFamily(group)];
+  const i = label ? (ladder?.findIndex((t) => t.match.test(label.trim())) ?? -1) : -1;
+  if (!ladder || i < 0) return null;
+  return { tier: ladder[i]!, ...(ladder[i + 1] ? { up: ladder[i + 1] } : {}), ...(i > 0 ? { down: ladder[i - 1] } : {}) };
+}
+
+export type PlanVerdict = 'fits' | 'short' | 'spare' | 'early';
+
+/** One day's highest use of a limit (`limit_daily`): `[YYYY-MM-DD, percent]`. */
+export type LimitDay = [string, number];
+
+export interface PlanCheckInput {
+  group: string;
+  planLabel: string | undefined;
+  /** The weekly (or, without one, 30-day) limit's highest use per day. */
+  weekly: readonly LimitDay[];
+  /** The 5-hour limit's highest use per day. */
+  session: readonly LimitDay[];
+  /** Today, UTC (the days above are UTC days). */
+  today: string;
+  /** The account's first record of either limit, older than the four weeks too. */
+  since?: string | null;
+  /** Last month's API-equivalent USD for this account's service, when it is this account's alone. */
+  apiUsdLastMonth?: number | null;
+}
+
+export interface PlanCheck {
+  /** null: the plan is not in the table (Team, Enterprise, Free, unknown): numbers only. */
+  verdict: PlanVerdict | null;
+  plan: string | null;
+  tier: PlanTier | null;
+  up?: PlanTier;
+  down?: PlanTier;
+  /** The four weeks' highest weekly use, oldest first; null for a week with no record. */
+  bars: Array<number | null>;
+  peak: number | null;
+  shortWeeks: number;
+  weeksWithData: number;
+  /** null when this plan has no 5-hour record (Ultra has no such limit). */
+  hitDays: number | null;
+  /** Days since the first record, today counted. */
+  recordDays: number;
+  /** The highest use as it would read on the plan below (name multiples), rounded. */
+  downPeak?: number;
+  /** What the plan below costs less, per month. */
+  saveUsd?: number;
+  /** Last month's API-equivalent ÷ the price, one decimal. */
+  times?: number;
+}
+
+const DAY = 86_400_000;
+const dayMs = (d: string) => Date.parse(`${d}T00:00:00Z`);
+
+export function checkPlan(input: PlanCheckInput): PlanCheck {
+  const R = PLAN_CHECK_RULES;
+  const today = dayMs(input.today);
+  const from = today - (R.weeks * 7 - 1) * DAY;
+  const inWindow = (days: readonly LimitDay[]) => days.filter(([d]) => dayMs(d) >= from && dayMs(d) <= today);
+  const weekly = inWindow(input.weekly);
+  const session = inWindow(input.session);
+  const bars: Array<number | null> = Array.from({ length: R.weeks }, (_, i) => {
+    const end = today - (R.weeks - 1 - i) * 7 * DAY;
+    const xs = weekly.filter(([d]) => dayMs(d) > end - 7 * DAY && dayMs(d) <= end).map(([, v]) => v);
+    return xs.length ? Math.max(...xs) : null;
+  });
+  const seen = bars.filter((b): b is number => b !== null);
+  const peak = seen.length ? Math.max(...seen) : null;
+  const shortWeeks = seen.filter((b) => b >= R.shortWeekPercent).length;
+  const hitDays = session.length ? session.filter(([, v]) => v >= R.hitPercent).length : null;
+  // Records older than the four weeks count too: someone recorded for months is not early.
+  const firstEver = [...input.weekly, ...input.session, ...(input.since ? [[input.since, 0] as LimitDay] : [])]
+    .map(([d]) => dayMs(d))
+    .reduce((a, b) => Math.min(a, b), Number.POSITIVE_INFINITY);
+  const recordDays = Number.isFinite(firstEver) ? Math.round((today - firstEver) / DAY) + 1 : 0;
+
+  const found = planTier(input.group, input.planLabel);
+  const base = { plan: found?.tier.name ?? input.planLabel ?? null, tier: found?.tier ?? null, bars, peak, shortWeeks, weeksWithData: seen.length, hitDays, recordDays };
+  const price = found?.tier.usd ?? null;
+  const times = price && input.apiUsdLastMonth && input.apiUsdLastMonth > 0 ? Math.round((input.apiUsdLastMonth / price) * 10) / 10 : undefined;
+  if (!found) return { verdict: null, ...base };
+  const { tier, up, down } = found;
+  const near = { ...(up ? { up } : {}), ...(down ? { down } : {}) };
+  if (recordDays < R.minDays) return { verdict: 'early', ...base, ...near };
+  if (shortWeeks >= R.shortWeeks || (hitDays ?? 0) >= R.shortSessionDays) return { verdict: 'short', ...base, ...near };
+  // Name multiples: tighter than measured, so a wrong answer says "go down" less often (rank-plan 3장).
+  if (down && tier.weekly && down.weekly && peak !== null && !hitDays) {
+    const downPeak = Math.round((peak * tier.weekly) / down.weekly);
+    if (seen.every((b) => (b * tier.weekly!) / down.weekly! < R.spareUnderPercent)) {
+      const saveUsd = tier.usd !== null && down.usd !== null ? Math.round((tier.usd - down.usd) * 100) / 100 : undefined;
+      return { verdict: 'spare', ...base, ...near, downPeak, ...(saveUsd ? { saveUsd } : {}) };
+    }
+  }
+  return { verdict: 'fits', ...base, ...near, ...(times ? { times } : {}) };
+}
+
+// ───────────────────────── words
+
+/** Whether the Korean reading of `word` ends in a final consonant, and whether that is ㄹ. */
+function batchim(word: string): 'none' | 'l' | 'other' {
+  const ch = word.trim().slice(-1);
+  const code = ch.charCodeAt(0) - 0xac00;
+  if (code >= 0 && code < 11172) {
+    const jong = code % 28;
+    return jong === 0 ? 'none' : jong === 8 ? 'l' : 'other';
+  }
+  // Digits as read: 영 일 이 삼 사 오 육 칠 팔 구 (10, 20, 100… end in 십, 백, 천: a final consonant).
+  if (/\d/.test(ch)) return '0368'.includes(ch) ? 'other' : '178'.includes(ch) ? 'l' : 'none';
+  if (/[l]/i.test(ch)) return 'l';
+  if (/[mn]/i.test(ch)) return 'other';
+  return 'none';
+}
+const iGa = (w: string) => `${w}${batchim(w) === 'none' ? '가' : '이'}`;
+const ro = (w: string) => `${w}${batchim(w) === 'other' ? '으로' : '로'}`;
+const yeotdamyeon = (w: string) => `${w}${batchim(w) === 'none' ? '였다면' : '이었다면'}`;
+
+const usd = (n: number) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
+
+export interface PlanCheckWords {
+  /** The verdict in one sentence; null when there is none (numbers only). */
+  title: string | null;
+  sub: string;
+  /** The plan's price, `월 $100`; null when unknown. */
+  price: string | null;
+  rows: Array<[string, string]>;
+}
+
+export function planCheckWords(c: PlanCheck, lang: 'ko' | 'en'): PlanCheckWords {
+  const ko = lang === 'ko';
+  const R = PLAN_CHECK_RULES;
+  const plan = c.plan ?? (ko ? '요금제' : 'Plan');
+  const monthly = (t: PlanTier) =>
+    t.usd !== null ? (ko ? `월 ${usd(t.usd)}` : `${usd(t.usd)}/mo`) : t.fromUsd ? (ko ? `월 ${usd(t.fromUsd)}부터` : `from ${usd(t.fromUsd)}/mo`) : '';
+  const price = c.tier && c.tier.usd !== null ? monthly(c.tier) : null;
+  const peakLine = c.peak === null ? (ko ? '아직 주간 한도 기록이 없어요' : 'No weekly limit record yet') : ko ? `지난 4주, 주간 한도 최고 ${Math.round(c.peak)}%` : `Last 4 weeks, weekly limit peak ${Math.round(c.peak)}%`;
+  const hitRow: Array<[string, string]> = c.hitDays === null ? [] : [[ko ? '5시간 한도에 닿은 날' : 'Days at the 5-hour limit', ko ? `${c.hitDays}일` : `${c.hitDays}`]];
+  switch (c.verdict) {
+    case 'early': {
+      const left = c.recordDays === 0 ? (ko ? '아직 한도 기록이 없어요.' : 'No limit record yet.') : ko ? `기록 ${c.recordDays}일째예요.` : `Day ${c.recordDays} of records.`;
+      return { title: ko ? '아직 일러요' : 'Too early to tell', sub: `${left} ${ko ? '2주 치가 쌓이면 알려 드려요.' : 'We’ll tell you after two weeks.'}`, price, rows: [] };
+    }
+    case 'short':
+      return {
+        title: ko ? `${iGa(plan)} 모자라요` : `${plan} is not enough`,
+        sub:
+          c.shortWeeks >= R.shortWeeks
+            ? ko
+              ? `${c.weeksWithData}주 가운데 ${c.shortWeeks}주, 주간 한도 ${R.shortWeekPercent}% 넘음`
+              : `${c.shortWeeks} of ${c.weeksWithData} weeks over ${R.shortWeekPercent}% of the weekly limit`
+            : peakLine,
+        price,
+        rows: [...hitRow, ...(c.up ? [[ko ? `한 단계 위 ${c.up.name}` : `One up: ${c.up.name}`, monthly(c.up)] as [string, string]] : [])],
+      };
+    case 'spare':
+      return {
+        title: ko ? `${iGa(plan)} 남아요` : `${plan} is more than enough`,
+        sub: peakLine,
+        price,
+        rows: [
+          ...(c.down && c.downPeak !== undefined ? [[ko ? `${yeotdamyeon(c.down.name)} 최고` : `Peak on ${c.down.name}`, `${c.downPeak}%`] as [string, string]] : []),
+          ...(c.down && c.saveUsd ? [[ko ? `${ro(c.down.name)} 내리면` : `On ${c.down.name}`, ko ? `월 ${usd(c.saveUsd)} 덜 내요` : `${usd(c.saveUsd)}/mo less`] as [string, string]] : []),
+        ],
+      };
+    case 'fits':
+      return {
+        title: ko ? `${iGa(plan)} 맞아요` : `${plan} fits`,
+        sub: peakLine,
+        price,
+        rows: [...hitRow, ...(c.times ? [[ko ? '지난달 쓴 양' : 'Last month', ko ? `구독료의 ${c.times}배` : `${c.times}× the subscription`] as [string, string]] : [])],
+      };
+    default:
+      return { title: null, sub: peakLine, price, rows: hitRow };
+  }
+}
+
+// ───────────────────────── accounts
+
+/** What `GET /v1/plan-check` answers. */
+export interface PlanCheckResponse {
+  today: string;
+  limits: Array<{ group: string; accountKey: string; weekly: LimitDay[]; session: LimitDay[]; since: string | null }>;
+  /** Last month's (UTC) API-equivalent USD per service. */
+  apiUsdByGroup: Record<string, number>;
+}
+
+export interface PlanCheckAccount {
+  group: string;
+  accountKey: string;
+  displayName: string;
+  /** The account's own name (개인, 회사) when it has one. */
+  accountLabel?: string;
+  planLabel: string;
+  check: PlanCheck;
+}
+
+/**
+ * One check per subscribed account (a plan label that is not an API key), most constrained first.
+ * The `구독료의 몇 배` line only when the service has one subscribed account: tokens are not split by
+ * account.
+ */
+export function planChecks(
+  providers: ReadonlyArray<{ providerGroup: string; accountKey?: string | undefined; accountLabel?: string | undefined; displayName: string; planLabel?: string | undefined }>,
+  answer: PlanCheckResponse,
+): PlanCheckAccount[] {
+  const accounts = new Map<string, Omit<PlanCheckAccount, 'check'>>();
+  for (const p of providers) {
+    if (!p.planLabel || /^(api|vertex)/i.test(p.planLabel)) continue;
+    const accountKey = p.accountKey ?? 'default';
+    accounts.set(`${p.providerGroup}\n${accountKey}`, {
+      group: p.providerGroup,
+      accountKey,
+      displayName: p.displayName,
+      ...(p.accountLabel ? { accountLabel: p.accountLabel } : {}),
+      planLabel: p.planLabel,
+    });
+  }
+  const perGroup = new Map<string, number>();
+  for (const a of accounts.values()) perGroup.set(a.group, (perGroup.get(a.group) ?? 0) + 1);
+  const order: Record<string, number> = { short: 0, spare: 1, fits: 2, early: 3 };
+  return [...accounts.values()]
+    .map((a) => {
+      const l = answer.limits.find((x) => x.group === a.group && x.accountKey === a.accountKey);
+      const check = checkPlan({
+        group: a.group,
+        planLabel: a.planLabel,
+        weekly: l?.weekly ?? [],
+        session: l?.session ?? [],
+        today: answer.today,
+        since: l?.since ?? null,
+        apiUsdLastMonth: perGroup.get(a.group) === 1 ? (answer.apiUsdByGroup[a.group] ?? null) : null,
+      });
+      return { ...a, check };
+    })
+    .sort((x, y) => (order[x.check.verdict ?? ''] ?? 4) - (order[y.check.verdict ?? ''] ?? 4));
+}

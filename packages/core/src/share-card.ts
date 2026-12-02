@@ -29,12 +29,14 @@ export interface ShareCardData {
 
 /**
  * Monthly list prices (USD) by plan name, to fill 구독료 in. A guess the person can correct on the
- * card screen (kept on that device). Unknown and team or enterprise plans count as unknown.
+ * card screen (kept on that device). Unknown and team or enterprise plans count as unknown. Sources
+ * and the plans' order: plan-check.ts PLAN_LADDERS (read 2026-12-02); ChatGPT `Pro` is one of $100,
+ * $200 or $500 and stays the $200 guess.
  */
 const PLAN_PRICES: Record<string, Array<[RegExp, number]>> = {
   claude: [[/^(max 20x|ultra)$/i, 200], [/^max( 5x)?$/i, 100], [/^pro$/i, 20], [/^free$/i, 0]],
   chatgpt: [[/^pro$/i, 200], [/^plus$/i, 20], [/^free$/i, 0]],
-  google: [[/ultra/i, 249.99], [/pro/i, 19.99], [/^free$/i, 0]],
+  google: [[/ultra 5x/i, 99.99], [/ultra/i, 199.99], [/pro/i, 19.99], [/plus/i, 4.99], [/^free$/i, 0]],
   grok: [[/heavy/i, 300], [/supergrok/i, 30], [/^free$/i, 0]],
 };
 
