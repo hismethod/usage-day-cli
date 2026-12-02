@@ -10,6 +10,15 @@ export const DEFAULT_RESET_STYLE: ResetStyle = 'at';
 /** Only a picked `in` is the time left: anything else, an older save without the field included, is the default. */
 export const parseResetStyle = (v: unknown): ResetStyle => (v === 'in' ? 'in' : 'at');
 
+/**
+ * A reset time as the screens tell it apart: to the minute (they never show seconds, and two reads of
+ * one reset differ by milliseconds), and to the quarter hour for a window at 0%, whose reset some
+ * services move with every read (now + 5 hours) until it starts. A reading that differs from the last
+ * one only below this carries nothing new: the PC does not send it and the server does not store it.
+ */
+export const resetMark = (w: { usedPercent: number; resetsAt: number | null }): number | null =>
+  w.resetsAt === null ? null : Math.round(w.resetsAt / (w.usedPercent === 0 ? 900_000 : 60_000));
+
 const KO_WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
 const EN_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

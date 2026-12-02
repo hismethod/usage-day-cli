@@ -15,7 +15,7 @@ import { deviceName, forgetThisComputer, refreshBackgroundJob, runConnect, runDi
 import { runLive } from './live.js';
 import { networkReason, networkText, type NetworkReason } from './network.js';
 import { CLI_VERSION, UPDATE_CHECK_MS, confirmUpdate, installedCli, readUpdateState, updateCli } from './update.js';
-import { keepTokenKeys, planPush, readSyncState, recordPush, syncStatePath, syncTarget, writeSyncState } from './sync-state.js';
+import { keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, writeSyncState } from './sync-state.js';
 import { detectLang, paint, type Lang } from './ui.js';
 import {
   LOCAL_COLLECTOR_PROVIDERS,
@@ -86,6 +86,8 @@ export interface CliConfigFile {
 export const DEFAULT_SERVER_URL = 'http://127.0.0.1:8787';
 const DEFAULT_WATCH_SECONDS = 60;
 const PUSH_TIMEOUT_MS = 30_000;
+/** The live sync's first limits always go out (a new CLI confirms itself on a push). */
+let pushedThisRun = false;
 const MIN_WATCH_SECONDS = 10;
 
 export function cliConfigPath(homeDir = os.homedir()): string {
@@ -475,8 +477,12 @@ async function collectAndPush(
     const kept = keepTokenKeys(bundle.payload, state, orca);
     bundle = { ...bundle, payload: kept.payload };
     const plan = planPush(bundle.payload, state, { target, nowMs: bundle.collectedAt, forceFull: parsed.full });
-    // A live round between limit refreshes that found no new tokens (a tool wrote a prompt, not usage) sends nothing.
-    if (live && !live.refresh && !plan.full && plan.bucketsSent === 0) return { bundle };
+    // A live round with no new hours sends nothing between limit refreshes (a tool wrote a prompt, not
+    // usage), nor when the limits read as at the last push: once a run and every ALIVE_EVERY_MS it goes anyway.
+    if (live && !plan.full && plan.bucketsSent === 0) {
+      if (!live.refresh) return { bundle };
+      if (pushedThisRun && limitsUnchanged(state, bundle.payload, bundle.collectedAt)) return { bundle };
+    }
 
     let response: Response;
     try {
@@ -504,6 +510,7 @@ async function collectAndPush(
       return 'uninstalled';
     }
     if (!response.ok) return { error: describePushFailure(response.status, body.error), reason: 'server' };
+    pushedThisRun = true;
     writeSyncState(
       stateFile,
       recordPush(state, bundle.payload, { target, nowMs: bundle.collectedAt, full: plan.full, tokenKeys: kept.tokenKeys }),
@@ -743,4 +750,4 @@ export async function runCli(
 }
 
 export { forgetThisComputer } from './connect.js';
-export { FULL_RESYNC_MS, keepTokenKeys, planPush, readSyncState, recordPush, syncStatePath, syncTarget, type PushPlan, type SyncState } from './sync-state.js';
+export { ALIVE_EVERY_MS, FULL_RESYNC_MS, keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, type PushPlan, type SyncState } from './sync-state.js';

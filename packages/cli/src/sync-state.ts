@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ALL_ACCOUNTS_KEY, type HourlyTokenBucket, type IngestPayload } from '@ai-usage-widget/core';
+import { ALL_ACCOUNTS_KEY, resetMark, type HourlyTokenBucket, type IngestPayload } from '@ai-usage-widget/core';
 
 /**
  * What this PC last got the server to store, so a 5-minute sync sends only the hours that changed.
@@ -22,10 +22,33 @@ export interface SyncState {
   sent: Record<string, Record<string, string>>;
   /** Per local tool (provider · source · group): the account key its tokens went under when Orca last answered. */
   tokenKeys?: Record<string, string>;
+  /** `limitsSignature` of the last accepted push, and when it went. */
+  limits?: string;
+  pushedAt?: number;
 }
 
 /** A full send at least this often, in case the server lost rows (restore, account re-added). */
 export const FULL_RESYNC_MS = 24 * 3600_000;
+
+/**
+ * A live round whose limits read as they did at the last push sends nothing, but one at least this
+ * often goes anyway: it says the PC is still there, so the dashboard's time of the readings stays recent.
+ */
+export const ALIVE_EVERY_MS = 15 * 60_000;
+
+/** What a push shows besides its hours, without reading times and with reset times as the screens tell them apart. */
+export function limitsSignature(payload: IngestPayload): string {
+  const shown = payload.snapshots.map(({ updatedAt: _at, hourlyBuckets: _hours, ...s }) => ({
+    ...s,
+    windows: s.windows.map((w) => ({ ...w, resetsAt: resetMark(w) })),
+  }));
+  return crypto.createHash('sha256').update(JSON.stringify(shown)).digest('hex').slice(0, 16);
+}
+
+/** Whether a push now would only repeat the last one, recently enough that the PC need not say it is still here. */
+export function limitsUnchanged(state: SyncState | null, payload: IngestPayload, nowMs: number): boolean {
+  return state?.limits === limitsSignature(payload) && nowMs - (state.pushedAt ?? 0) < ALIVE_EVERY_MS;
+}
 
 export function syncStatePath(homeDir: string): string {
   return path.join(homeDir, '.ai-usage-widget', 'sync-state.json');
@@ -159,6 +182,8 @@ export function recordPush(
     target: opts.target,
     lastFullAt: opts.full ? opts.nowMs : (state?.lastFullAt ?? opts.nowMs),
     sent,
+    limits: limitsSignature(collected),
+    pushedAt: opts.nowMs,
     ...((opts.tokenKeys ?? state?.tokenKeys) ? { tokenKeys: opts.tokenKeys ?? state?.tokenKeys } : {}),
   };
 }
