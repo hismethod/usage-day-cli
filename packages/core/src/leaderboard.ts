@@ -77,6 +77,15 @@ const EXAMPLE_WEEK: ReadonlyArray<readonly [string, number, readonly string[]]> 
   ['@arin-k', 4.1e7, ['claude']],
   ['한줄씩', 2.2e7, ['antigravity']],
 ];
+/** The example board's chosen names on an English screen (handles stay as they are). */
+const EXAMPLE_NAMES_EN: Readonly<Record<string, string>> = {
+  새벽네시: 'night-owl',
+  리팩터링중: 'refactoring',
+  점심은코드: 'lunch.code',
+  조용한커밋: 'quiet-commit',
+  밤샘금지: 'no-all-nighters',
+  한줄씩: 'one-line-a-day',
+};
 /** A month is four weeks and a bit, each person a little differently. */
 const MONTH_FACTOR = [4.3, 4.1, 4.6, 3.9, 4.4];
 
@@ -84,9 +93,9 @@ const MONTH_FACTOR = [4.3, 4.1, 4.6, 3.9, 4.4];
  * The example board for `kind`, ranked, with the viewer's own total placed where it falls (`me`).
  * A viewer with no tokens in the period has no row.
  */
-export function exampleBoard(kind: LeaderboardKind, mine?: Omit<LeaderboardRow, 'rank' | 'me'> | null): LeaderboardRow[] {
+export function exampleBoard(kind: LeaderboardKind, mine?: Omit<LeaderboardRow, 'rank' | 'me'> | null, lang: 'ko' | 'en' = 'ko'): LeaderboardRow[] {
   const rows: Array<Omit<LeaderboardRow, 'rank'>> = EXAMPLE_WEEK.map(([name, tokens, groups], i) => ({
-    name,
+    name: lang === 'en' ? (EXAMPLE_NAMES_EN[name] ?? name) : name,
     github: name.startsWith('@'),
     groups: [...groups],
     tokens: kind === 'month' ? Math.round(tokens * MONTH_FACTOR[i % MONTH_FACTOR.length]!) : tokens,
