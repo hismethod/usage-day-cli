@@ -30,6 +30,15 @@ export function lastFinishedPeriod(kind: LeaderboardKind, nowMs: number): Leader
   return { key: `w${new Date(start).toISOString().slice(0, 10)}`, kind, start, end };
 }
 
+/** The week in progress (this Monday 00:00 UTC to the next): `이번 주`, counted as it goes. */
+export function currentWeek(nowMs: number): LeaderboardPeriod {
+  const start = lastFinishedPeriod('week', nowMs).end;
+  return { key: `n${new Date(start).toISOString().slice(0, 10)}`, kind: 'week', start, end: start + 7 * DAY };
+}
+
+/** What a board ranks by: every token (the dashboard's number) or the tokens the AI wrote. */
+export type LeaderboardBasis = 'total' | 'output';
+
 export const medianOf = (xs: readonly number[]): number => {
   if (xs.length === 0) return 0;
   const s = [...xs].sort((a, b) => a - b);
