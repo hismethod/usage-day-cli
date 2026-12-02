@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CliIo, FirstSync } from './index.js';
 import { BRAND_CONFIG } from '@ai-usage-widget/core';
+import { networkReason, networkText } from './network.js';
 import { paint, type Lang } from './ui.js';
 
 /**
@@ -32,6 +33,8 @@ export const windowsTaskName = () => `ai-usage-widget-sync-${os.userInfo().usern
 /** The first sync's cap: past it the background job takes over and the prompt comes back. */
 export const FIRST_SYNC_TIMEOUT_MS = 20_000;
 const EXCHANGE_TIMEOUT_MS = 15_000;
+/** `connect` could not reach the site (its line said why): the scripts tell the connect screen (`reason=network`). */
+export const EXIT_NETWORK = 3;
 
 const TEXT = {
   en: {
@@ -49,6 +52,7 @@ const TEXT = {
     background: 'From here on, new usage syncs in the background within a minute or two while you work.',
     dashboard: (url: string) => `Dashboard: ${url}`,
     wsl: 'WSL: this covers the AI tools you run inside WSL, while WSL is running. For tools you run on Windows itself, use the PowerShell command.',
+    cannotReach: (site: string) => `Couldn't reach ${site}.`,
   },
   ko: {
     connected: `${BRAND_CONFIG.name}에 이 PC를 연결했어요`,
@@ -65,6 +69,7 @@ const TEXT = {
     background: 'AI 도구를 쓰는 동안 백그라운드에서 1~2분 안에 새 숫자를 보내요.',
     dashboard: (url: string) => `대시보드: ${url}`,
     wsl: 'WSL: WSL 안에서 쓰는 AI 도구를 WSL이 켜져 있는 동안 읽어요. Windows에서 바로 쓰는 도구는 PowerShell 명령으로 연결해 주세요.',
+    cannotReach: (site: string) => `${site}에 연결하지 못했어요.`,
   },
 } satisfies Record<Lang, unknown>;
 
@@ -452,13 +457,19 @@ export async function forgetThisComputer(
   // Files first: when the background job itself heard token_revoked, removing the job ends it.
   const dir = path.join(homeDir, '.ai-usage-widget');
   const livePid = livePidIn(dir);
-  for (const file of ['cli-config.json', 'sync-state.json', 'live.pid', 'update.json', 'sync-task.xml', ...['ai-usage.mjs', 'ai-usage.prev.mjs', 'ai-usage.next.mjs'].map((name) => path.join('bin', name))]) {
+  for (const file of ['cli-config.json', 'sync-state.json', 'sync-error.json', 'live.pid', 'update.json', 'sync-task.xml', ...['ai-usage.mjs', 'ai-usage.prev.mjs', 'ai-usage.next.mjs'].map((name) => path.join('bin', name))]) {
     fs.rmSync(path.join(dir, file), { force: true });
   }
   try {
     fs.rmdirSync(path.join(dir, 'bin')); // only when empty
   } catch {
     // Not there, or holds something else: leave it.
+  }
+  try {
+    // The Node.js the connect command fetched (item 94). Windows keeps a running node.exe: then it stays.
+    fs.rmSync(path.join(dir, 'node'), { recursive: true, force: true });
+  } catch {
+    // Still running: a later disconnect, or the person, removes it.
   }
   const removedAgent =
     opts.background === false
@@ -544,6 +555,13 @@ async function finishConnect(args: ConnectArgs, io: CliIo, defaults: ConnectDefa
   return 0;
 }
 
+/** The site never answered: says why, in words a person can act on. */
+function unreachable(io: CliIo, base: string, err: unknown): number {
+  const lang = io.lang ?? 'en';
+  io.stderr(`${TEXT[lang].cannotReach(base)} ${networkText(networkReason(err), lang, new URL(base).host)}`);
+  return EXIT_NETWORK;
+}
+
 async function connectWithCode(args: ConnectArgs, io: CliIo, defaults: ConnectDefaults): Promise<number> {
   const base = args.server.replace(/\/+$/, '');
   let res: Response;
@@ -554,9 +572,8 @@ async function connectWithCode(args: ConnectArgs, io: CliIo, defaults: ConnectDe
       body: JSON.stringify({ code: args.code, deviceHint: deviceHint(), deviceName: deviceName() }),
       signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
     });
-  } catch {
-    io.stderr(`Cannot reach ${base}.`);
-    return 1;
+  } catch (err) {
+    return unreachable(io, base, err);
   }
   const body = (await res.json().catch(() => ({}))) as { ingestToken?: string; error?: string };
   if (!res.ok || !body.ingestToken) {
@@ -587,9 +604,8 @@ export async function runConnect(argv: string[], io: CliIo, defaults: ConnectDef
       return 1;
     }
     code = (await res.json()) as typeof code;
-  } catch {
-    io.stderr(`Cannot reach ${base}.`);
-    return 1;
+  } catch (err) {
+    return unreachable(io, base, err);
   }
 
   const link = code.verificationUrl ?? `${base}/?connect=${code.userCode}`;

@@ -2,7 +2,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runCli } from './index.js';
+import { BRAND_CONFIG } from '@ai-usage-widget/core';
+import { cliConfigPath, readCliConfig, runCli } from './index.js';
+import { trustSystemCertificates, useSystemProxy } from './network.js';
 import { CLI_VERSION, installedCli, settleUpdateOnStart } from './update.js';
 
 const argv = process.argv.slice(2);
@@ -28,6 +30,15 @@ const putBack =
   argv.includes('--live') && path.resolve(process.argv[1] ?? '') === installedCli(os.homedir()) ? settleUpdateOnStart(os.homedir()) : null;
 if (putBack !== null) {
   process.stderr.write(`${new Date().toISOString()} Version ${CLI_VERSION} never synced; put version ${putBack} back. Restarting.\n`);
+}
+// A company network: the system's certificates and proxy, as the browser uses them (network.ts).
+// Not for `--version`, which the apps ask before every start.
+if (putBack === null && argv[0] !== '--version') {
+  const flag = (name: string) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
+  trustSystemCertificates();
+  await useSystemProxy(
+    flag('--server') ?? flag('--endpoint') ?? process.env.AI_USAGE_ENDPOINT ?? readCliConfig(cliConfigPath(flag('--home'))).server ?? BRAND_CONFIG.publicOrigin,
+  );
 }
 const exitCode = putBack !== null ? 0 : await runCli(argv);
 process.exitCode = exitCode;

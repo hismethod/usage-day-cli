@@ -13,6 +13,7 @@ import {
 } from '@ai-usage-widget/core';
 import { deviceName, forgetThisComputer, refreshBackgroundJob, runConnect, runDisconnect, type CommandRunner } from './connect.js';
 import { runLive } from './live.js';
+import { networkReason, networkText, type NetworkReason } from './network.js';
 import { CLI_VERSION, UPDATE_CHECK_MS, confirmUpdate, installedCli, readUpdateState, updateCli } from './update.js';
 import { keepTokenKeys, planPush, readSyncState, recordPush, syncStatePath, syncTarget, writeSyncState } from './sync-state.js';
 import { detectLang, paint, type Lang } from './ui.js';
@@ -420,7 +421,9 @@ interface PushResult {
   latestCli?: number;
 }
 
-type Round = { bundle: Awaited<ReturnType<typeof collectMachine>>; pushResult?: PushResult } | { error: string } | 'uninstalled';
+/** Why a round sent nothing: the network's reason, or `server` when the site answered with an error. */
+export type SyncFailure = NetworkReason | 'server';
+type Round = { bundle: Awaited<ReturnType<typeof collectMachine>>; pushResult?: PushResult } | { error: string; reason?: SyncFailure } | 'uninstalled';
 
 /** Collects and (with `--push`) sends once. `'uninstalled'`: the dashboard removed this PC, and it has just cleaned itself up. */
 async function collectAndPush(
@@ -484,8 +487,9 @@ async function collectAndPush(
         // A stalled server must not hold a sync (or the connect command) open.
         signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
       });
-    } catch {
-      return { error: `Cannot reach ${url}: is the server running? (pnpm live:up)` };
+    } catch (err) {
+      const reason = networkReason(err);
+      return { error: `Cannot reach ${url}: ${networkText(reason, io.lang ?? 'en', new URL(url).host)}`, reason };
     }
 
     let body: { accepted?: number; error?: string } = {};
@@ -499,7 +503,7 @@ async function collectAndPush(
       io.stdout('This computer was removed from your account. Stopped the background sync and deleted its settings.');
       return 'uninstalled';
     }
-    if (!response.ok) return { error: describePushFailure(response.status, body.error) };
+    if (!response.ok) return { error: describePushFailure(response.status, body.error), reason: 'server' };
     writeSyncState(
       stateFile,
       recordPush(state, bundle.payload, { target, nowMs: bundle.collectedAt, full: plan.full, tokenKeys: kept.tokenKeys }),
@@ -574,6 +578,21 @@ function resolveSettings(parsed: ParsedCollectArgs): ResolvedSettings {
       (accountLabel ? deriveAccountKey(accountLabel) : undefined),
     deviceId: parsed.deviceId ?? saved.deviceId,
   };
+}
+
+/**
+ * The live sync's last failed round, `{ at, reason }`, for the Mac and Windows apps' 아직 보내지 못했어요
+ * (item 94). Gone once a round sends.
+ */
+export const syncErrorPath = (homeDir: string) => path.join(homeDir, '.ai-usage-widget', 'sync-error.json');
+
+function noteSyncError(homeDir: string, reason: SyncFailure | null): void {
+  try {
+    if (reason) fs.writeFileSync(syncErrorPath(homeDir), `${JSON.stringify({ at: Date.now(), reason })}\n`, { mode: 0o600 });
+    else fs.rmSync(syncErrorPath(homeDir), { force: true });
+  } catch {
+    // A note for the apps only: the sync goes on without it.
+  }
 }
 
 /** `connect`'s first sync: everything once, described for the person waiting at the terminal. */
@@ -677,6 +696,8 @@ export async function runCli(
         changed: (io.platform ?? process.platform) === 'win32' ? () => logsChangedSince(Date.now() - 3600_000) : undefined,
         round: async (refresh) => {
           const round = await collectAndPush(parsed, settings, io, { refresh, memo });
+          // A round between limit refreshes with nothing new sends nothing: it says nothing either way.
+          if (round !== 'uninstalled' && ('error' in round || round.pushResult)) noteSyncError(homeDir, 'error' in round ? (round.reason ?? 'server') : null);
           if (round === 'uninstalled' || 'error' in round) return round;
           if (installed && round.pushResult) {
             confirmUpdate(homeDir);

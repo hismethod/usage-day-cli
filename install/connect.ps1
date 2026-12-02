@@ -65,7 +65,7 @@
   try {
     Invoke-WebRequest -UseBasicParsing -Uri "$Site/connect/ai-usage.mjs" -OutFile "$Cli.download"
   } catch {
-    if ($Ko) { & $Stop 'download' ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('7YyM7J287J2EIOuCtOugpOuwm+yngCDrqrvtlojslrTsmpQuIOyduO2EsOuEtyDsl7DqsrDsnYQg7ZmV7J247ZWY6rOgIHVzYWdlLmRheSDtmZTrqbTsnZgg66qF66C57J2EIOuLpOyLnCDrtpnsl6wg64Sj7Ja0IOyjvOyEuOyalC4='))) } else { & $Stop 'download' "Couldn't download the CLI. Check your connection, then paste the command from usage.day again." }
+    if ($Ko) { & $Stop 'download' ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('7YyM7J287J2EIOuCtOugpOuwm+yngCDrqrvtlojslrTsmpQuIOyduO2EsOuEtyDsl7DqsrDsnYQg7ZmV7J247ZWY6rOgIHVzYWdlLmRheSDtmZTrqbTsnZgg66qF66C57J2EIOuLpOyLnCDrtpnsl6wg64Sj7Ja0IOyjvOyEuOyalC4='))) } else { & $Stop 'download' "Couldn't download what it needs. Check your connection, then paste the command from usage.day again." }
     return
   }
   Move-Item -Force "$Cli.download" $Cli
