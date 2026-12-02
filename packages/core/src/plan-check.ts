@@ -111,6 +111,8 @@ export interface PlanCheck {
   weeksWithData: number;
   /** null when this plan has no 5-hour record (Ultra has no such limit). */
   hitDays: number | null;
+  /** Days the 5-hour record covers so far (today counted): the hit-day line waits for two weeks of it. */
+  sessionSpan: number;
   /** Days since the first record, today counted. */
   recordDays: number;
   /** The highest use as it would read on the plan below (name multiples), rounded. */
@@ -140,6 +142,7 @@ export function checkPlan(input: PlanCheckInput): PlanCheck {
   const peak = seen.length ? Math.max(...seen) : null;
   const shortWeeks = seen.filter((b) => b >= R.shortWeekPercent).length;
   const hitDays = session.length ? session.filter(([, v]) => v >= R.hitPercent).length : null;
+  const sessionSpan = session.length ? Math.round((today - Math.min(...session.map(([d]) => dayMs(d)))) / DAY) + 1 : 0;
   // Records older than the four weeks count too: someone recorded for months is not early.
   const firstEver = [...input.weekly, ...input.session, ...(input.since ? [[input.since, 0] as LimitDay] : [])]
     .map(([d]) => dayMs(d))
@@ -147,7 +150,7 @@ export function checkPlan(input: PlanCheckInput): PlanCheck {
   const recordDays = Number.isFinite(firstEver) ? Math.round((today - firstEver) / DAY) + 1 : 0;
 
   const found = planTier(input.group, input.planLabel);
-  const base = { plan: found?.tier.name ?? input.planLabel ?? null, tier: found?.tier ?? null, bars, peak, shortWeeks, weeksWithData: seen.length, hitDays, recordDays };
+  const base = { plan: found?.tier.name ?? input.planLabel ?? null, tier: found?.tier ?? null, bars, peak, shortWeeks, weeksWithData: seen.length, hitDays, sessionSpan, recordDays };
   const price = found?.tier.usd ?? null;
   const times = price && input.apiUsdLastMonth && input.apiUsdLastMonth > 0 ? Math.round((input.apiUsdLastMonth / price) * 10) / 10 : undefined;
   if (!found) return { verdict: null, ...base };
@@ -205,7 +208,8 @@ export function planCheckWords(c: PlanCheck, lang: 'ko' | 'en'): PlanCheckWords 
     t.usd !== null ? (ko ? `월 ${usd(t.usd)}` : `${usd(t.usd)}/mo`) : t.fromUsd ? (ko ? `월 ${usd(t.fromUsd)}부터` : `from ${usd(t.fromUsd)}/mo`) : '';
   const price = c.tier && c.tier.usd !== null ? monthly(c.tier) : null;
   const peakLine = c.peak === null ? (ko ? '아직 주간 한도 기록이 없어요' : 'No weekly limit record yet') : ko ? `지난 4주, 주간 한도 최고 ${Math.round(c.peak)}%` : `Last 4 weeks, weekly limit peak ${Math.round(c.peak)}%`;
-  const hitRow: Array<[string, string]> = c.hitDays === null ? [] : [[ko ? '5시간 한도에 닿은 날' : 'Days at the 5-hour limit', ko ? `${c.hitDays}일` : `${c.hitDays}`]];
+  // `0일` over a few days of records would read as four weeks without one.
+  const hitRow: Array<[string, string]> = c.hitDays === null || c.sessionSpan < R.minDays ? [] : [[ko ? '5시간 한도에 닿은 날' : 'Days at the 5-hour limit', ko ? `${c.hitDays}일` : `${c.hitDays}`]];
   switch (c.verdict) {
     case 'early': {
       const left = c.recordDays === 0 ? (ko ? '아직 한도 기록이 없어요.' : 'No limit record yet.') : ko ? `기록 ${c.recordDays}일째예요.` : `Day ${c.recordDays} of records.`;
