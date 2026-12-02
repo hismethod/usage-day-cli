@@ -121,8 +121,10 @@ export interface PlanCheck {
   weeksWithData: number;
   /** null when this plan has no 5-hour record (Ultra has no such limit). */
   hitDays: number | null;
-  /** Days the 5-hour record covers so far (today counted): the hit-day line waits for two weeks of it. */
+  /** Days the 5-hour record covers so far (today counted): the hit-day line waits for a week of it. */
   sessionSpan: number;
+  /** Days in the four weeks with a 5-hour record: what `hitDays` is out of. */
+  sessionDays: number;
   /** Days since the first record, today counted. */
   recordDays: number;
   /** Days in the four weeks with a record of either limit: a day without one is unknown, not unused. */
@@ -189,6 +191,7 @@ export function checkPlan(input: PlanCheckInput): PlanCheck {
     weeksWithData: seen.length,
     hitDays,
     sessionSpan,
+    sessionDays: new Set(session.map(([d]) => d)).size,
     recordDays,
     recordedDays,
     provisional: false,
@@ -218,24 +221,6 @@ export function checkPlan(input: PlanCheckInput): PlanCheck {
 
 // ───────────────────────── words
 
-/** Whether the Korean reading of `word` ends in a final consonant, and whether that is ㄹ. */
-function batchim(word: string): 'none' | 'l' | 'other' {
-  const ch = word.trim().slice(-1);
-  const code = ch.charCodeAt(0) - 0xac00;
-  if (code >= 0 && code < 11172) {
-    const jong = code % 28;
-    return jong === 0 ? 'none' : jong === 8 ? 'l' : 'other';
-  }
-  // Digits as read: 영 일 이 삼 사 오 육 칠 팔 구 (10, 20, 100… end in 십, 백, 천: a final consonant).
-  if (/\d/.test(ch)) return '0368'.includes(ch) ? 'other' : '178'.includes(ch) ? 'l' : 'none';
-  if (/[l]/i.test(ch)) return 'l';
-  if (/[mn]/i.test(ch)) return 'other';
-  return 'none';
-}
-const iGa = (w: string) => `${w}${batchim(w) === 'none' ? '가' : '이'}`;
-const ro = (w: string) => `${w}${batchim(w) === 'other' ? '으로' : '로'}`;
-const yeotdamyeon = (w: string) => `${w}${batchim(w) === 'none' ? '였다면' : '이었다면'}`;
-
 const usd = (n: number) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
 
 export interface PlanCheckWords {
@@ -245,79 +230,106 @@ export interface PlanCheckWords {
   /** The plan's price, `월 $100`; null when unknown. */
   price: string | null;
   rows: Array<[string, string]>;
-  /** Under the rows, quieter: a provisional verdict says when it becomes final. */
+  /** Under the rows, quieter: an early verdict says when it becomes final. */
   note: string | null;
 }
 
+/**
+ * The card's words (docs/copy/plan-and-team-ko-en.md, the admin's choices of item 102). Verdicts call
+ * the plan `지금 요금제` (`your plan`): plan names stay in the card's head only, since few people know
+ * which of Pro and Max is which. An early verdict ends in `~아 보여요` (`So far, … looks like`).
+ */
 export function planCheckWords(c: PlanCheck, lang: 'ko' | 'en'): PlanCheckWords {
   const ko = lang === 'ko';
   const R = PLAN_CHECK_RULES;
-  const plan = c.plan ?? (ko ? '요금제' : 'Plan');
   const monthly = (t: PlanTier) =>
     t.usd !== null ? (ko ? `월 ${usd(t.usd)}` : `${usd(t.usd)}/mo`) : t.fromUsd ? (ko ? `월 ${usd(t.fromUsd)}부터` : `from ${usd(t.fromUsd)}/mo`) : '';
   const price = c.tier && c.tier.usd !== null ? monthly(c.tier) : null;
-  // A provisional verdict names the days it read instead of four weeks it does not have.
-  const span = c.provisional ? (ko ? `기록 ${c.recordedDays}일` : `${c.recordedDays} days of records`) : ko ? '지난 4주' : 'Last 4 weeks';
-  const peakLine = c.peak === null ? (ko ? '아직 주간 한도 기록이 없어요' : 'No weekly limit record yet') : ko ? `${span}, 주간 한도 최고 ${Math.round(c.peak)}%` : `${span}, weekly limit peak ${Math.round(c.peak)}%`;
-  // `0일` over a few days of records would read as weeks without one.
-  const hitRow: Array<[string, string]> = c.hitDays === null || c.sessionSpan < R.provisionalDays ? [] : [[ko ? '5시간 한도에 닿은 날' : 'Days at the 5-hour limit', ko ? `${c.hitDays}일` : `${c.hitDays}`]];
-  // shortcut: temporary words until item 102's Korean·English term table lands; swap them there.
-  const soFar = (koTitle: string, enTitle: string) => (c.provisional ? (ko ? `지금까지는 ${koTitle}` : `So far, ${enTitle}`) : ko ? koTitle : enTitle);
-  const note = c.provisional ? (ko ? '4주 치가 쌓이면 확정해요.' : 'Final after four weeks of records.') : null;
+  const peak = c.peak === null ? null : Math.round(c.peak);
+  const peakLine = (spare: boolean) =>
+    peak === null
+      ? ko
+        ? '아직 주간 한도 기록이 없어요'
+        : 'No weekly limit data yet'
+      : c.provisional
+        ? ko
+          ? `${c.recordedDays}일 동안 주간 한도를 ${peak}%까지 썼어요`
+          : `Up to ${peak}% of your weekly limit in ${c.recordedDays} days`
+        : ko
+          ? `가장 많이 쓴 주${spare ? '에도' : '에'} 주간 한도 ${peak}%`
+          : `Busiest week: ${peak}% of your weekly limit`;
+  // `없어요` over a few days of records would read as weeks without one.
+  const hitRow: Array<[string, string]> =
+    c.hitDays === null || c.sessionSpan < R.provisionalDays
+      ? []
+      : [[ko ? '5시간 한도를 다 쓴 날' : 'Days you hit the 5-hour limit', c.hitDays === 0 ? (ko ? '없어요' : 'None') : ko ? `${c.sessionDays}일 중 ${c.hitDays}일` : `${c.hitDays} of ${c.sessionDays}`]];
+  const verdict = (final: [string, string], early: [string, string]) => (c.provisional ? early : final)[ko ? 0 : 1];
+  const note = c.provisional ? (ko ? '먼저 본 결과예요. 4주가 차면 확실해져요.' : 'Early estimate. Final after 4 weeks of data.') : null;
   switch (c.verdict) {
     case 'early': {
       const left = R.provisionalDays - c.recordedDays;
-      const lead = c.recordedDays === 0 ? (ko ? '아직 한도 기록이 없어요.' : 'No limit record yet.') : ko ? `기록 ${c.recordedDays}일째예요.` : `Day ${c.recordedDays} of records.`;
       return {
-        title: c.now !== undefined ? (ko ? `이번 주 한도 ${Math.round(c.now)}% 썼어요` : `${Math.round(c.now)}% of this week’s limit used`) : ko ? '아직 일러요' : 'Too early to tell',
-        sub: `${lead} ${ko ? `${left}일 뒤 알려 드려요.` : `We’ll tell you in ${left} day${left === 1 ? '' : 's'}.`}`,
+        title: c.now !== undefined ? (ko ? `주간 한도를 지금 ${Math.round(c.now)}% 썼어요` : `${Math.round(c.now)}% of your weekly limit used`) : ko ? '아직 일러요' : 'Too early to tell',
+        sub:
+          c.recordedDays === 0
+            ? ko
+              ? `아직 한도 기록이 없어요. ${R.provisionalDays}일 치가 모이면 먼저 알려 드릴게요.`
+              : `No limit data yet. First estimate after ${R.provisionalDays} days of data.`
+            : ko
+              ? `기록이 ${c.recordedDays}일 치 모였어요. ${left}일 치가 더 모이면 먼저 알려 드릴게요.`
+              : `${c.recordedDays} day${c.recordedDays === 1 ? '' : 's'} of data so far. First estimate after ${left} more.`,
         price,
         rows: [],
         note: null,
       };
     }
-    case 'short':
+    case 'short': {
+      const byWeeks = c.shortWeeks >= R.shortWeeks;
+      // Short on 5-hour days alone: the days are the reason, said once in the line and not again below.
+      const bySession = !byWeeks && !c.signal && c.hitDays !== null;
       return {
-        title: soFar(`${iGa(plan)} 모자라요`, `${plan} is not enough`),
-        sub:
-          c.shortWeeks >= R.shortWeeks
+        title: verdict(['지금 요금제로는 모자라요', 'Your plan isn’t enough'], ['지금 요금제로는 모자라 보여요', 'So far, your plan doesn’t look like enough']),
+        sub: byWeeks
+          ? ko
+            ? `${c.weeksWithData}주 중 ${c.shortWeeks}주, 주간 한도를 거의 다 썼어요`
+            : `Near your weekly limit in ${c.shortWeeks} of ${c.weeksWithData} weeks`
+          : c.signal && 'weekly' in c.signal
             ? ko
-              ? `${c.weeksWithData}주 가운데 ${c.shortWeeks}주, 주간 한도 ${R.shortWeekPercent}% 넘음`
-              : `${c.shortWeeks} of ${c.weeksWithData} weeks over ${R.shortWeekPercent}% of the weekly limit`
-            : c.signal && 'weekly' in c.signal
+              ? '지난 7일 사이에 주간 한도를 다 썼어요'
+              : 'Hit your weekly limit in the last 7 days'
+            : c.signal
               ? ko
-                ? '지난 7일, 주간 한도에 닿음'
-                : 'Weekly limit reached in the last 7 days'
-              : c.signal
-                ? ko
-                  ? `지난 7일 가운데 ${c.signal.sessionDays}일, 5시간 한도에 닿음`
-                  : `5-hour limit reached on ${c.signal.sessionDays} of the last 7 days`
-                : peakLine,
+                ? `지난 7일 중 ${c.signal.sessionDays}일, 5시간 한도를 다 썼어요`
+                : `Hit your 5-hour limit on ${c.signal.sessionDays} of the last 7 days`
+              : ko
+                ? `${c.sessionDays}일 중 ${c.hitDays}일, 5시간 한도를 다 썼어요`
+                : `Hit your 5-hour limit on ${c.hitDays} of ${c.sessionDays} days`,
         price,
-        rows: [...hitRow, ...(c.up ? [[ko ? `한 단계 위 ${c.up.name}` : `One up: ${c.up.name}`, monthly(c.up)] as [string, string]] : [])],
+        rows: [...(bySession ? [] : hitRow), ...(c.up ? [[ko ? '한 단계 위 요금제' : 'One plan up', monthly(c.up)] as [string, string]] : [])],
         note,
       };
+    }
     case 'spare':
       return {
-        title: soFar(`${iGa(plan)} 남아요`, `${plan} is more than enough`),
-        sub: peakLine,
+        title: verdict(['지금 요금제가 넉넉해요', 'Your plan is more than you need'], ['지금 요금제가 넉넉해 보여요', 'So far, your plan looks like more than you need']),
+        sub: peakLine(true),
         price,
         rows: [
-          ...(c.down && c.downPeak !== undefined ? [[ko ? `${yeotdamyeon(c.down.name)} 최고` : `Peak on ${c.down.name}`, `${c.downPeak}%`] as [string, string]] : []),
-          ...(c.down && c.saveUsd ? [[ko ? `${ro(c.down.name)} 내리면` : `On ${c.down.name}`, ko ? `월 ${usd(c.saveUsd)} 덜 내요` : `${usd(c.saveUsd)}/mo less`] as [string, string]] : []),
+          ...(c.downPeak !== undefined ? [[ko ? '한 단계 아래 요금제였다면' : 'Same week, one plan down', ko ? `주간 한도 ${c.downPeak}%` : `${c.downPeak}% of weekly limit`] as [string, string]] : []),
+          ...(c.saveUsd ? [[ko ? '한 단계 내리면' : 'One plan down saves', ko ? `월 ${usd(c.saveUsd)} 덜 내요` : `${usd(c.saveUsd)}/mo`] as [string, string]] : []),
         ],
         note,
       };
     case 'fits':
       return {
-        title: soFar(`${iGa(plan)} 맞아요`, `${plan} fits`),
-        sub: peakLine,
+        title: verdict(['지금 요금제가 딱 맞아요', 'Your plan is the right fit'], ['지금 요금제가 딱 맞아 보여요', 'So far, your plan looks like the right fit']),
+        sub: peakLine(false),
         price,
-        rows: [...hitRow, ...(c.times ? [[ko ? '지난달 쓴 양' : 'Last month', ko ? `구독료의 ${c.times}배` : `${c.times}× the subscription`] as [string, string]] : [])],
+        rows: [...hitRow, ...(c.times ? [[ko ? '지난달, API 요금으로 치면' : 'Last month at API rates', ko ? `구독료의 ${c.times}배` : `${c.times}× your plan price`] as [string, string]] : [])],
         note,
       };
     default:
-      return { title: null, sub: peakLine, price, rows: hitRow, note: null };
+      return { title: null, sub: peakLine(false), price, rows: hitRow, note: null };
   }
 }
 
@@ -370,10 +382,11 @@ export function planChecks(
       planLabel: p.planLabel,
     });
   }
-  // The weekly limit now, from the freshest card of each account whose week has not reset since.
+  // The weekly limit now, from the freshest card of each account whose week has not reset since. An
+  // old reading of this week still counts (the dashboard shows it too); one from before the reset does not.
   const nowByAccount = new Map<string, { at: number; used: number }>();
   for (const p of providers) {
-    const w = p.windows?.find((x) => x.key === 'weekly_7d' && x.windowStatus === 'active');
+    const w = p.windows?.find((x) => x.key === 'weekly_7d' && x.windowStatus !== 'reset_elapsed');
     const key = `${p.providerGroup}\n${p.accountKey ?? 'default'}`;
     if (w && (p.updatedAt ?? 0) >= (nowByAccount.get(key)?.at ?? -1)) nowByAccount.set(key, { at: p.updatedAt ?? 0, used: w.usedPercent });
   }
