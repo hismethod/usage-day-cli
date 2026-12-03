@@ -61,6 +61,18 @@ export function resetAtSentence(at: number, now: number, lang: 'ko' | 'en'): str
 }
 
 /**
+ * An alert's body (item 105): within a day the time (`오후 9:00에 리셋돼요` / `Resets at 9:00 PM`),
+ * further the date (`12월 4일(금)에 리셋돼요` / `Resets Fri, Dec 4`), as the server's usage push has it
+ * (packages/server/src/push.ts `resetLine`), here in this device's time.
+ */
+export function resetBody(at: number, now: number, lang: 'ko' | 'en'): string {
+  const p = resetAtParts(at, now, lang);
+  const d = new Date(at);
+  if (lang === 'ko') return `${p.soon ? p.time : `${d.getMonth() + 1}월 ${d.getDate()}일(${KO_WEEKDAYS[d.getDay()]})`}에 리셋돼요`;
+  return p.soon ? `Resets at ${p.time}` : `Resets ${EN_WEEKDAYS[d.getDay()]}, ${EN_MONTHS[d.getMonth()]} ${d.getDate()}`;
+}
+
+/**
  * The short forms for a narrow place, longest first, to take the first that fits: under 24 hours
  * the time alone (`오후 3:00`, `오전 12:30` past midnight); further, the date with the time, then the
  * date alone (`12월 1일(화)`): a far reset always keeps its date.

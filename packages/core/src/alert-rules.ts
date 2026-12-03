@@ -166,42 +166,87 @@ export function previewAlerts(
   return out.sort((a, b) => a.rank - b.rank).map(({ rank: _rank, ...p }) => p);
 }
 
+/** What one limit, or several together, alert: the summary's words take it apart by language. */
+export interface AlertKinds {
+  reset: boolean;
+  /** Below 100, ascending. */
+  percents: number[];
+  /** 다 쓰면, 100%. */
+  full: boolean;
+}
+
 /** The words of an account's one-line summary (`alertSummary`), from the screen's own language. */
 export interface AlertSummaryWords {
   off: string;
-  /** What one limit alerts, in the language's own grammar: `리셋되면, 80%, 95% 쓰면`, `reset and limit-reached alerts`. */
-  kinds: (alert: { reset: boolean; percents: number[]; full: boolean }) => string;
-  /** One limit on: `주간만 리셋되면`. */
-  only: (limit: string, kinds: string) => string;
-  /** One limit of several: `5시간은 리셋되면`. */
-  each: (limit: string, kinds: string) => string;
+  /** What every limit gets: `리셋되면, 80%, 95% 쓰면`, `reset and limit-reached alerts`. */
+  kinds: (alert: AlertKinds) => string;
+  /** What some limits get on top of that: `주간은 80%·95%도`, `plus 80% and 95% for weekly`. */
+  extra: (limits: string, alert: AlertKinds) => string;
+  /** Only these limits alert: `주간만 리셋되면`, `reset alerts for weekly`. */
+  only: (limits: string, kinds: string) => string;
+  /** A part when nothing is common to every limit: `5시간은 리셋되면`, `5-hour: reset alerts`. */
+  each: (limits: string, kinds: string) => string;
+  /** Limits named together: `5시간·주간`, `5-hour and weekly`. */
+  join: (names: string[]) => string;
+  /** When not even the first part fits the row. */
   mixed: string;
-  /** The longest list of `each` that still fits on the row; longer (or 0) says `mixed`. */
-  maxEach: number;
+}
+
+/** Room on an account's row, in em of its font: the app's callout on a 390pt phone (the web popover has more). */
+export const ALERT_SUMMARY_EM = 17.5;
+
+/** About how wide a line is in em: Hangul a full em, Latin and digits under half (measured on the 알림 rows). */
+export function textEm(text: string): number {
+  let em = 0;
+  for (const ch of text) {
+    const c = ch.codePointAt(0)!;
+    em += c >= 0x2e80 ? 1 : ch === ' ' ? 0.26 : ch === '%' ? 0.8 : /[0-9]/.test(ch) ? 0.56 : /[A-Z]/.test(ch) ? 0.6 : /[a-z]/.test(ch) ? 0.42 : 0.28;
+  }
+  return em;
 }
 
 /**
  * What an account alerts, in words, for its row on the app's 알림 screen and the web popover
- * (docs/design/alerts-v2 5장, copy review on #225): `꺼짐`, the kinds when every limit is the same
- * (`리셋되면, 다 쓰면`), `주간만 리셋되면`, `5시간은 리셋되면, 주간은 다 쓰면`, else `mixed`. `limits` are
- * as the person gets them (after `pushedUsage`); the first letter is capitalised for English.
+ * (docs/design/alerts-v2 5장, item 105): `꺼짐`; what every limit gets (`리셋되면, 다 쓰면`) and then
+ * only what differs (`리셋되면, 주간은 80%·95%도`); `주간만 리셋되면`; `5시간은 리셋되면, 주간은 다 쓰면`.
+ * Limits sharing a period (`주간` and `Fable 주간`) are called by it when all of them differ alike.
+ * Parts go broadest first, and a part that would run past the row is left to the sheet instead of
+ * being cut mid-word. `limits` are as the person gets them (after `pushedUsage`); `period` is the
+ * limit's period in words (`주간` for `Fable 주간`), or empty. English gets its first letter capitalised.
  */
-export function alertSummary(limits: ReadonlyArray<{ name: string; rule: LimitAlert }>, words: AlertSummaryWords): string {
-  const parts = (r: LimitAlert) => {
-    const percents = [...r.usage].filter((n) => n < FULL_PERCENT).sort((a, b) => a - b);
-    return { reset: r.reset, percents, full: r.usage.includes(FULL_PERCENT) };
+export function alertSummary(limits: ReadonlyArray<{ name: string; period: string; rule: LimitAlert }>, words: AlertSummaryWords): string {
+  const cap = (line: string) => `${line.charAt(0).toUpperCase()}${line.slice(1)}`;
+  const has = (r: LimitAlert, kind: number) => (kind === 0 ? r.reset : r.usage.includes(kind));
+  // Each kind (0 = reset, else a percent) with the limits that have it; kinds the same limits have go together.
+  const kinds = [...new Set(limits.flatMap((l) => [...(l.rule.reset ? [0] : []), ...l.rule.usage]))].sort((a, b) => a - b);
+  const groups = new Map<string, { members: number[]; kinds: number[] }>();
+  for (const kind of kinds) {
+    const members = limits.flatMap((l, i) => (has(l.rule, kind) ? [i] : []));
+    const group = groups.get(members.join()) ?? { members, kinds: [] };
+    group.kinds.push(kind);
+    groups.set(members.join(), group);
+  }
+  const list = [...groups.values()].sort((a, b) => b.members.length - a.members.length || a.members[0]! - b.members[0]!);
+  if (list.length === 0) return cap(words.off);
+  const said = (g: { kinds: number[] }): AlertKinds => ({ reset: g.kinds.includes(0), percents: g.kinds.filter((k) => k > 0 && k < FULL_PERCENT), full: g.kinds.includes(FULL_PERCENT) });
+  const subject = ({ members }: { members: number[] }) => {
+    const period = limits[members[0]!]!.period;
+    const wholePeriod = period !== '' && members.every((i) => limits[i]!.period === period) && limits.filter((l) => l.period === period).length === members.length;
+    return wholePeriod ? period : members.length === 1 ? limits[members[0]!]!.name : words.join(members.map((i) => limits[i]!.name));
   };
-  const count = (r: LimitAlert) => Number(r.reset) + r.usage.length;
-  const on = limits.filter((l) => count(l.rule) > 0);
-  const said = on.map((l) => words.kinds(parts(l.rule)));
-  const line = (() => {
-    if (on.length === 0) return words.off;
-    if (on.length === limits.length && said.every((w) => w === said[0])) return said[0]!;
-    if (on.length === 1) return words.only(on[0]!.name, said[0]!);
-    const each = on.map((l, i) => words.each(l.name, said[i]!)).join(', ');
-    return on.every((l) => count(l.rule) === 1) && each.length <= words.maxEach ? each : words.mixed;
-  })();
-  return `${line.charAt(0).toUpperCase()}${line.slice(1)}`;
+  const common = list[0]!.members.length === limits.length ? list[0] : undefined;
+  const parts = common
+    ? [words.kinds(said(common)), ...list.slice(1).map((g) => words.extra(subject(g), said(g)))]
+    : list.length === 1
+      ? [words.only(subject(list[0]!), words.kinds(said(list[0]!)))]
+      : list.map((g) => words.each(subject(g), words.kinds(said(g))));
+  let line = '';
+  for (const part of parts) {
+    const next = line ? `${line}, ${part}` : part;
+    if (textEm(cap(next)) > ALERT_SUMMARY_EM) break;
+    line = next;
+  }
+  return cap(line || words.mixed);
 }
 
 /** `A`, `A and B`, `A, B, and C`: an English list (Hermes has no Intl.ListFormat). */
