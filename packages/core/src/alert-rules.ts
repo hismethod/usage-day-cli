@@ -165,3 +165,51 @@ export function previewAlerts(
   }
   return out.sort((a, b) => a.rank - b.rank).map(({ rank: _rank, ...p }) => p);
 }
+
+/** The words of an account's one-line summary (`alertSummary`), from the screen's own language. */
+export interface AlertSummaryWords {
+  off: string;
+  /** What one limit alerts, in the language's own grammar: `리셋되면, 80%, 95% 쓰면`, `reset and limit-reached alerts`. */
+  kinds: (alert: { reset: boolean; percents: number[]; full: boolean }) => string;
+  /** One limit on: `주간만 리셋되면`. */
+  only: (limit: string, kinds: string) => string;
+  /** One limit of several: `5시간은 리셋되면`. */
+  each: (limit: string, kinds: string) => string;
+  mixed: string;
+  /** The longest list of `each` that still fits on the row; longer (or 0) says `mixed`. */
+  maxEach: number;
+}
+
+/**
+ * What an account alerts, in words, for its row on the app's 알림 screen and the web popover
+ * (docs/design/alerts-v2 5장, copy review on #225): `꺼짐`, the kinds when every limit is the same
+ * (`리셋되면, 다 쓰면`), `주간만 리셋되면`, `5시간은 리셋되면, 주간은 다 쓰면`, else `mixed`. `limits` are
+ * as the person gets them (after `pushedUsage`); the first letter is capitalised for English.
+ */
+export function alertSummary(limits: ReadonlyArray<{ name: string; rule: LimitAlert }>, words: AlertSummaryWords): string {
+  const parts = (r: LimitAlert) => {
+    const percents = [...r.usage].filter((n) => n < FULL_PERCENT).sort((a, b) => a - b);
+    return { reset: r.reset, percents, full: r.usage.includes(FULL_PERCENT) };
+  };
+  const count = (r: LimitAlert) => Number(r.reset) + r.usage.length;
+  const on = limits.filter((l) => count(l.rule) > 0);
+  const said = on.map((l) => words.kinds(parts(l.rule)));
+  const line = (() => {
+    if (on.length === 0) return words.off;
+    if (on.length === limits.length && said.every((w) => w === said[0])) return said[0]!;
+    if (on.length === 1) return words.only(on[0]!.name, said[0]!);
+    const each = on.map((l, i) => words.each(l.name, said[i]!)).join(', ');
+    return on.every((l) => count(l.rule) === 1) && each.length <= words.maxEach ? each : words.mixed;
+  })();
+  return `${line.charAt(0).toUpperCase()}${line.slice(1)}`;
+}
+
+/** `A`, `A and B`, `A, B, and C`: an English list (Hermes has no Intl.ListFormat). */
+export const enList = (items: readonly string[]): string =>
+  items.length <= 2 ? items.join(' and ') : `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+
+/** `5시간은`, `주간은`, `Pro는`: a word with the Korean topic particle (은 after a final consonant). */
+export function koTopic(word: string): string {
+  const c = word.charCodeAt(word.length - 1) - 0xac00;
+  return `${word}${c >= 0 && c < 11172 && c % 28 !== 0 ? '은' : '는'}`;
+}
