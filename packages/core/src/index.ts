@@ -16,3 +16,4 @@ export * from './leaderboard.js';
 export * from './plan-check.js';
 export * from './alert-rules.js';
 export * from './limit-forecast.js';
+export * from './pc-link.js';
