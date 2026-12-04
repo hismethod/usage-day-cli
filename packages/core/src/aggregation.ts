@@ -1590,12 +1590,16 @@ export function quotaWindow(
  * Plans that have no 5-hour limit at all: Claude Max 20x (collectors before build 2 called it
  * "Ultra", and stored snapshots still say so); Pro and Max keep theirs. An account that is not
  * verified yet still reports a 5-hour window, and a reported window always wins over this list.
+ * Grok: its weekly pool (#271) comes without the 2-hour windows, so a missing one is no limit either.
  */
 export function planHasNoSessionLimit(view: Pick<WidgetProviderView, 'providerGroup' | 'planLabel'>): boolean {
-  return view.providerGroup === 'claude' && /^(ultra|max 20x)$/i.test(view.planLabel ?? '');
+  return view.providerGroup === 'grok' || (view.providerGroup === 'claude' && /^(ultra|max 20x)$/i.test(view.planLabel ?? ''));
 }
 
-/** Grok has one rolling window (2 hours) per mode and nothing weekly: the week basis is no limit, never 0%. */
+/**
+ * Grok without its weekly pool (an app before #271, or an account with only the 2-hour windows):
+ * the week basis is no limit, never 0%.
+ */
 export function planHasNoWeekLimit(view: Pick<WidgetProviderView, 'providerGroup'>): boolean {
   return view.providerGroup === 'grok';
 }

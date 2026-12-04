@@ -2,10 +2,14 @@ import type { UsageWindow } from './schemas.js';
 import { addModelLimit, limitPeriod, modelLimitWindow, resetMs, titleOf } from './model-limits.js';
 
 /**
- * Grok (`POST https://grok.com/rest/rate-limits`, one request per mode): each answer is a rolling
- * window (`windowSizeSeconds`, 7200 = 2 hours) with `remainingQueries` of `totalQueries` (or the
- * `…Tokens` pair). The first `DEFAULT` answer is the card's own limit; every other mode is a
- * per-model bar named after the mode. A mode the account's tier lacks just answers nothing usable.
+ * Grok, read by the phone app from grok.com in two ways:
+ *
+ * - `GET /rest/grok/credits` (#271): the plan's one usage pool that Grok, Grok Bot and the rest share,
+ *   a week long (a month on some plans). When an account has one, it is the card's only limit.
+ * - `POST /rest/rate-limits`, one request per mode, read only for an account without the pool: each
+ *   answer is a rolling window (`windowSizeSeconds`, 7200 = 2 hours) with `remainingQueries` of
+ *   `totalQueries` (or the `…Tokens` pair). The first `DEFAULT` answer is the card's own limit; every
+ *   other mode is a per-model bar named after the mode. A mode the tier lacks answers nothing usable.
  */
 
 /** The modes the phone asks for, in order. `modelName` is what grok.com expects beside the kind. */
@@ -74,4 +78,28 @@ export function grokRateLimitWindows(raw: unknown, nowMs: number): UsageWindow[]
     addModelLimit(windows, modelLimitWindow(name, limitPeriod(r.seconds), r.usedPercent, r.resetsAt));
   }
   return windows;
+}
+
+/**
+ * The `config` of `GET /rest/grok/credits` as one window: `creditUsagePercent` (absent or null at 0%),
+ * `currentPeriod.type` and its `end` as the reset. Null when the account has no such pool.
+ */
+export function grokCreditsWindow(raw: unknown): UsageWindow | null {
+  const c = obj(raw);
+  const period = obj(c.currentPeriod);
+  const std: [string, string] | null =
+    period.type === 'USAGE_PERIOD_TYPE_WEEKLY' ? ['weekly_7d', '7d'] : period.type === 'USAGE_PERIOD_TYPE_MONTHLY' ? ['monthly_30d', '30d'] : null;
+  if (!std) return null;
+  const used = Math.min(100, num(c.creditUsagePercent) ?? 0);
+  return { key: std[0], label: std[1], usedPercent: Number(used.toFixed(2)), resetsAt: resetMs(period.end) };
+}
+
+/**
+ * `{ credits, modes }` as the account's windows. With a pool the 2-hour mode windows are left out:
+ * they do not count Grok Bot and stay full while the pool runs down, so beside it they only mislead.
+ */
+export function grokUsageWindows(raw: unknown, nowMs: number): UsageWindow[] {
+  const u = obj(raw);
+  const pool = grokCreditsWindow(u.credits);
+  return pool ? [pool] : grokRateLimitWindows(u.modes, nowMs);
 }

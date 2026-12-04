@@ -63,7 +63,7 @@ export interface PlanTier {
  * - Google: https://gemini.google/subscriptions, read 2026-12-02. AI Plus $4.99, AI Pro $19.99,
  *   AI Ultra 5x $99.99 and Ultra 20x $199.99 (5x and 20x AI Pro's limits).
  * - xAI (https://grok.com/plans, 2026-12-02: Plus, Premium 4x, Super 15x, Ultra 50x Plus, priced in
- *   won there) is not here: Grok's limits are 2-hour windows, nothing a week of records can judge.
+ *   won there) is not here yet: its weekly usage arrived with #271 and has no week of records behind it.
  *
  * Team plans (`<family>-team`, #258) are priced per member, monthly billing as above:
  * - Claude Team: https://claude.com/pricing and https://support.claude.com/en/articles/9266767, read
