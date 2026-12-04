@@ -351,18 +351,48 @@ export interface CollectOrcaAccountsOptions {
 }
 
 export async function collectOrcaAccounts(options: CollectOrcaAccountsOptions = {}): Promise<CollectorResult[]> {
+  return (await readOrcaAccounts(options)).results;
+}
+
+/**
+ * The Google account agy is signed in to on this machine, as Orca tells it (`result.antigravity
+ * .currentAccount`, read from agy's own sign-in when `identityKnown`), even while Orca gives no
+ * limits: agy's reading is that account's, keyed as Orca keys it. Orca not knowing, or no Orca: no
+ * key, and nothing of agy's is sent (review S3: never another account's card).
+ */
+export function orcaAgyAccount(json: unknown): { accountKey: string; accountAliases?: string[] } | undefined {
+  const current = (json as { result?: { antigravity?: { currentAccount?: { subject?: unknown; identityKnown?: unknown } } } } | null)?.result?.antigravity?.currentAccount;
+  return current?.identityKnown === true && typeof current.subject === 'string' && current.subject.length > 0 ? accountIdentity('google', current.subject) : undefined;
+}
+
+/**
+ * Whether Orca has Antigravity's limits in hand, read or failing (review S1): anything but absent
+ * (1.4.280 to 1.4.287) or its "usage off" mark (`providerDisabledUsageSnapshot`: unavailable, never
+ * updated, no error). While it does, agy is not asked as well.
+ */
+export function orcaHasAntigravity(json: unknown): boolean {
+  const limits = (json as { result?: { rateLimits?: { antigravity?: { status?: unknown; updatedAt?: unknown; error?: unknown } | null } } } | null)?.result?.rateLimits?.antigravity;
+  if (!limits || typeof limits !== 'object') return false;
+  return !(limits.status === 'unavailable' && !limits.updatedAt && !limits.error);
+}
+
+/** `collectOrcaAccounts`, the account agy is signed in to (`orcaAgyAccount`) and whether Orca has Antigravity's limits in hand. */
+export async function readOrcaAccounts(
+  options: CollectOrcaAccountsOptions = {},
+): Promise<{ results: CollectorResult[]; antigravity?: { accountKey: string; accountAliases?: string[] }; hasAntigravity?: boolean }> {
   let raw: string;
   try {
     raw = await (options.runOrcaAccountList ?? (() => runOrcaCli(['account', 'list', '--json'], 30_000)))();
   } catch (err) {
     // Installed but not running (or not answering in time) is not the same as not installed.
-    return [unavailable('orca', orcaFailureReason(err))];
+    return { results: [unavailable('orca', orcaFailureReason(err))] };
   }
   let json: unknown;
   try {
     json = JSON.parse(raw);
   } catch {
-    return [unavailable('orca', 'orca_cli_returned_invalid_json')];
+    return { results: [unavailable('orca', 'orca_cli_returned_invalid_json')] };
   }
-  return parseOrcaAccountList(json, options.nowMs);
+  const antigravity = orcaAgyAccount(json);
+  return { results: parseOrcaAccountList(json, options.nowMs), ...(antigravity ? { antigravity } : {}), hasAntigravity: orcaHasAntigravity(json) };
 }

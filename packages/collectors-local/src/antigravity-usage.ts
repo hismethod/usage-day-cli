@@ -1,0 +1,325 @@
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AgyStatus, UsageWindow } from '@ai-usage-widget/core';
+import { orcaWindows } from './orca-accounts.js';
+
+/**
+ * Antigravity's limits read from its own CLI (`agy -p /usage`), in a round Orca gave none (#257). On
+ * by default (the admin, 2026-12-04): Google's Antigravity terms now allow running the unmodified CLI
+ * headless and calling it from other tools (terms §6, FAQ), and Orca reads it again by default from
+ * 1.4.288 (#54408). Its owner can turn it off on the web. The safeguards are Orca's, as of v1.4.288
+ * (src/main/rate-limits/providers/antigravity): agy runs only where a saved sign-in is seen without
+ * any prompt, never on a locked keychain, with the updater off, a deadline that ends its whole process
+ * tree, at most every 15 minutes, and a stop after a sign-in page or a spent turn. No secret is read
+ * and no Google API is called: agy does both.
+ */
+
+// Orca's antigravity-usage-command.ts. `--print-timeout` lets agy give up and say why before the process timeout.
+export const AGY_USAGE_ARGS = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s'] as const;
+export const AGY_USAGE_TIMEOUT_MS = 30_000;
+export const AGY_VERSION_TIMEOUT_MS = 5_000;
+/** Before 1.1.11 `/usage` in print mode spends a model turn. */
+export const AGY_MIN_VERSION = '1.1.11';
+/** No background update (a Windows console stealing focus, Orca #27390) and none mid-read; agy wants `true`, not `1`. */
+export const AGY_ENV = { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' } as const;
+/** At most this often, as Orca does. */
+export const AGY_READ_EVERY_MS = 15 * 60_000;
+/** agy runs only on a server "on" at most this old (review B1): turned off on the web, no run after. */
+export const AGY_CONFIRMED_FOR_MS = 5 * 60_000;
+/** The last reading is sent until this old (the screens' stale line), through a failed read or a restart (review S4). */
+export const AGY_SEND_FOR_MS = 60 * 60_000;
+const MAX_OUTPUT_BYTES = 512 * 1024;
+const SESSION_MINUTES = 300;
+const WEEKLY_MINUTES = 10_080;
+
+interface AgyBucket {
+  group: string;
+  usedPercent: number;
+  windowMinutes: number;
+  resetsAt: number | null;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+const text = (v: unknown): string | null => (typeof v === 'string' && v.length > 0 ? v : null);
+const resetTime = (v: unknown): number | null => {
+  const at = text(v) ? new Date(v as string).getTime() : NaN;
+  return Number.isFinite(at) ? at : null;
+};
+/** Orca's deriveMostConstrainedWindow: the bucket closest to its limit stands for the period. */
+const worst = (buckets: AgyBucket[]): AgyBucket | null =>
+  buckets.length === 0 ? null : buckets.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a));
+
+/**
+ * One `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[…]}}}` line from agy's output
+ * (log noise around it allowed), in the shape `orca account list --json` gives Antigravity, so the
+ * windows come out with the same keys and names as through Orca. Null when there is no such reply.
+ */
+export function parseAgyUsage(stdout: string): { status: 'ok'; session: AgyBucket | null; weekly: AgyBucket | null; buckets: AgyBucket[] } | null {
+  for (const line of stdout.split('\n')) {
+    let value: unknown;
+    try {
+      value = line.trim().startsWith('{') ? JSON.parse(line.trim()) : null;
+    } catch {
+      continue;
+    }
+    if (!isRecord(value) || value.status !== 'SUCCESS' || !isRecord(value.command) || value.command.name !== 'usage') continue;
+    const data = value.command.data;
+    if (!isRecord(data) || !Array.isArray(data.groups)) continue;
+    const buckets: AgyBucket[] = [];
+    for (const group of data.groups) {
+      const name = isRecord(group) ? text(group.name) : null;
+      if (!name || !Array.isArray(group.buckets)) continue;
+      for (const raw of group.buckets) {
+        // Disabled means unmetered: drawn as unused it would invent room beside a pool that is out (Orca #22511).
+        if (!isRecord(raw) || raw.disabled === true || typeof raw.remaining_fraction !== 'number' || !Number.isFinite(raw.remaining_fraction)) continue;
+        const minutes = raw.window === 'weekly' ? WEEKLY_MINUTES : raw.window === '5h' ? SESSION_MINUTES : 0;
+        buckets.push({ group: name, usedPercent: Math.min(100, Math.max(0, Math.round((1 - raw.remaining_fraction) * 100))), windowMinutes: minutes, resetsAt: resetTime(raw.reset_time) });
+      }
+    }
+    if (data.groups.length > 0 && buckets.length === 0) continue;
+    return {
+      status: 'ok',
+      session: worst(buckets.filter((b) => b.windowMinutes === SESSION_MINUTES)),
+      weekly: worst(buckets.filter((b) => b.windowMinutes === WEEKLY_MINUTES)),
+      buckets,
+    };
+  }
+  return null;
+}
+
+/** A turn or a conversation in the output: agy took `/usage` as a prompt and spent quota on it. */
+export function agyRanModelTurn(stdout: string): boolean {
+  return stdout.split('\n').some((line) => {
+    try {
+      const v = JSON.parse(line.trim()) as Record<string, unknown>;
+      return (typeof v.num_turns === 'number' && v.num_turns > 0) || text(v.conversation_id) !== null;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** agy 1.4.2 prints this after opening a browser sign-in page, then waits for it. */
+export const agyAskedSignIn = (stderr: string): boolean => stderr.includes('Authentication required. Please visit the URL');
+
+/** `1.5.23` (or `agy 1.5.23`) at least AGY_MIN_VERSION. */
+export function agyVersionOk(output: string): boolean {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(output);
+  if (!m) return false;
+  const [a, b, c] = AGY_MIN_VERSION.split('.').map(Number);
+  const v = [Number(m[1]), Number(m[2]), Number(m[3])];
+  return v[0]! !== a ? v[0]! > a! : v[1]! !== b ? v[1]! > b! : v[2]! >= c!;
+}
+
+export interface AgyRun {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+/** One command's answer: `security` and `osascript` on macOS (tests stand in for them). */
+export type Probe = (program: string, args: readonly string[], timeoutMs: number) => Promise<{ code: number | null; stdout: string }>;
+
+export interface AgyUsageDeps {
+  homeDir: string;
+  nowMs: number;
+  /** When the switch was turned on (or the default's date): a new one lifts a stop held for the last. */
+  since: number;
+  env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
+  /** Stands in for running agy (tests): this module's tests never start it. */
+  run?: (program: string, args: readonly string[], timeoutMs: number) => Promise<AgyRun>;
+  /** Stands in for `security` / `osascript` (tests). */
+  probe?: Probe;
+}
+
+export { AGY_STATUSES, type AgyStatus } from '@ai-usage-widget/core';
+
+export type AgyUsageResult = { windows: UsageWindow[]; readAt: number } | { status: Exclude<AgyStatus, 'ok'>; evidence?: string };
+
+/** Where agy lives: PATH (a LaunchAgent's is short), then its installer's folder. */
+export function agyCandidates(homeDir: string, env: Record<string, string | undefined>, platform: NodeJS.Platform = process.platform): string[] {
+  const name = platform === 'win32' ? 'agy.exe' : 'agy';
+  const dirs = [...(env.PATH ?? env.Path ?? '').split(platform === 'win32' ? ';' : ':').filter(Boolean), path.join(homeDir, '.local', 'bin')];
+  return [...new Set(dirs.map((dir) => path.join(dir, name)))].filter((file) => fs.existsSync(file));
+}
+
+/** Our own settings stay ours: agy gets the environment without this program's variables (review S10). */
+const agyEnv = (env: Record<string, string | undefined>) => ({
+  ...Object.fromEntries(Object.entries(env).filter(([k]) => !/^AI_USAGE_/i.test(k))),
+  ...AGY_ENV,
+});
+
+/**
+ * Runs agy and, past the deadline, ends its whole process tree (review S5): the group on macOS and
+ * Linux (TERM, then KILL two seconds later), `taskkill /T` on Windows. It answers within the deadline
+ * plus three seconds whatever agy does.
+ */
+export function runAgy(program: string, args: readonly string[], timeoutMs: number, env: Record<string, string | undefined>): Promise<AgyRun> {
+  return new Promise((resolve) => {
+    const win = process.platform === 'win32';
+    const child = spawn(program, [...args], { env: agyEnv(env), windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let done = false;
+    const take = (buf: string, chunk: Buffer) => (buf.length < MAX_OUTPUT_BYTES ? buf + chunk.toString('utf8') : buf);
+    child.stdout?.on('data', (c: Buffer) => (stdout = take(stdout, c)));
+    child.stderr?.on('data', (c: Buffer) => (stderr = take(stderr, c)));
+    const kill = (signal: NodeJS.Signals) => {
+      try {
+        if (win) execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => undefined);
+        else if (child.pid) process.kill(-child.pid, signal);
+      } catch {
+        // Already gone.
+      }
+    };
+    const finish = (code: number | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(deadline);
+      clearTimeout(hard);
+      resolve({ code, stdout: stdout.slice(0, MAX_OUTPUT_BYTES), stderr: stderr.slice(0, MAX_OUTPUT_BYTES), timedOut });
+    };
+    const deadline = setTimeout(() => {
+      timedOut = true;
+      kill('SIGTERM');
+      setTimeout(() => kill('SIGKILL'), 2_000).unref();
+    }, timeoutMs);
+    const hard = setTimeout(() => finish(null), timeoutMs + 3_000);
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code));
+  });
+}
+
+const runQuiet: Probe = (program, args, timeoutMs) =>
+  new Promise((resolve) => {
+    execFile(program, [...args], { timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 }, (err, stdout) =>
+      resolve({ code: err ? (typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : null) : 0, stdout: String(stdout ?? '') }),
+    );
+  });
+
+// Orca's native-macos-credentials.ts: SecKeychainGetStatus reads the lock state without ever showing an unlock dialog.
+const KEYCHAIN_LOCK_CHECK_JXA = [
+  'ObjC.import("Security");',
+  'function run(argv) {',
+  '  var status = Ref();',
+  '  var err;',
+  '  if (argv.length > 0 && argv[0]) {',
+  '    var ref = Ref();',
+  '    err = $.SecKeychainOpen(argv[0], ref);',
+  '    if (err !== 0) return "error";',
+  '    err = $.SecKeychainGetStatus(ref[0], status);',
+  '  } else {',
+  '    err = $.SecKeychainGetStatus(null, status);',
+  '  }',
+  '  if (err !== 0) return "error";',
+  '  return (status[0] & 1) ? "unlocked" : "locked";',
+  '}',
+].join('\n');
+const ITEM_NOT_FOUND = 44; // errSecItemNotFound
+
+/**
+ * Whether agy holds a saved sign-in here, told without any prompt (review B2, Orca #54524), and what
+ * marks it (its time), so a stop held for a sign-in lifts once that changes. In agy's own order, as
+ * Orca's agy-credential-presence.ts (review N3): on macOS the keychain first, its item's attributes
+ * (never its secret: no `-w`) and its lock state, so a locked keychain stops it even beside a token
+ * file; then agy's file store. Elsewhere only the file store can be seen without a prompt (agy may
+ * keep the sign-in in the system's credential store): without it, agy is not asked.
+ */
+export async function agySignIn(
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform,
+  probe: Probe = runQuiet,
+): Promise<{ evidence: string } | { status: 'signed_out' | 'keychain_locked' | 'cannot_check' }> {
+  if (platform === 'darwin') {
+    const item = await probe('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity'], 3_000);
+    if (item.code === 0 && item.stdout) {
+      // Attributes read even from a locked keychain: its lock state decides, as agy would prompt to unlock it.
+      const keychain = /^keychain:\s+"(.+)"$/m.exec(item.stdout)?.[1];
+      const lock = await probe('/usr/bin/osascript', ['-l', 'JavaScript', '-e', KEYCHAIN_LOCK_CHECK_JXA, ...(keychain ? [keychain] : [])], 5_000);
+      if (lock.stdout.trim() !== 'unlocked') return { status: 'keychain_locked' };
+      const changed = /"mdat"<timedate>=(?:0x[0-9A-F]+\s+)?"([^"]+)"/.exec(item.stdout)?.[1] ?? 'present';
+      return { evidence: `keychain:${changed}` };
+    }
+    if (item.code !== ITEM_NOT_FOUND) return { status: 'keychain_locked' };
+  }
+  try {
+    const file = fs.statSync(path.join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'));
+    if (file.isFile()) return { evidence: `file:${Math.round(file.mtimeMs)}` };
+  } catch {
+    // No file store.
+  }
+  return { status: platform === 'darwin' ? 'signed_out' : 'cannot_check' };
+}
+
+/**
+ * What this PC keeps about reading agy (`~/.ai-usage-widget/agy-usage.json`, 0600), so a restart, the
+ * one-off `collect` and a second process all keep to it (review S2): the server's last answer about
+ * the switch, when agy was last run, the last reading (sent until it is an hour old, review S4), a
+ * stop, and the last outcome for the web.
+ */
+export interface AgyState {
+  /** The switch as the server last said (`since`: on from then; 0: off), and when it said so. */
+  switch?: { since: number; at: number };
+  askedAt?: number;
+  lastRunAt?: number;
+  /** Whose it is, as named when it was read (none: the server's card for this PC, index.ts agyLimits). */
+  reading?: { windows: UsageWindow[]; readAt: number; accountKey?: string };
+  /** A sign-in page or a spent turn: no run while the switch's `since` and the sign-in's `evidence` are the same. */
+  hold?: { since: number; evidence: string; status: 'held' | 'signed_out' };
+  status?: { status: AgyStatus; at: number };
+  /** The `status` the server last heard (cli agy-switch.ts): the same one is not said again (review N6). */
+  reported?: { status: AgyStatus; at: number };
+}
+
+const stateFile = (homeDir: string) => path.join(homeDir, '.ai-usage-widget', 'agy-usage.json');
+
+export function readAgyState(homeDir: string): AgyState {
+  try {
+    const raw = JSON.parse(fs.readFileSync(stateFile(homeDir), 'utf8')) as unknown;
+    return raw && typeof raw === 'object' ? (raw as AgyState) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** False when it could not be kept (a read-only home, a full disk): agy is then not run (review N2). */
+export function writeAgyState(homeDir: string, state: AgyState): boolean {
+  try {
+    const file = stateFile(homeDir);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(state), { mode: 0o600 });
+    fs.renameSync(`${file}.tmp`, file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One read, Orca's way: a saved sign-in seen first (else agy is not started, so no browser sign-in
+ * page and no keychain dialog), agy found, a version that answers `/usage` without a model turn, then
+ * the read. A sign-in page it opened anyway, or a turn it spent, holds every later read until the
+ * switch is turned on again or the sign-in changes (review S8). Not found and too old stay quiet.
+ */
+export async function readAgyUsage(deps: AgyUsageDeps, hold?: AgyState['hold']): Promise<AgyUsageResult> {
+  const signIn = await agySignIn(deps.homeDir, deps.platform, deps.probe);
+  if ('status' in signIn) return signIn;
+  if (hold && hold.since === deps.since && hold.evidence === signIn.evidence) return { status: 'held', evidence: signIn.evidence };
+  const env = deps.env ?? process.env;
+  const program = agyCandidates(deps.homeDir, env, deps.platform)[0];
+  if (!program) return { status: 'not_found' };
+  const run = deps.run ?? ((p, args, ms) => runAgy(p, args, ms, env));
+  const version = await run(program, ['--version'], AGY_VERSION_TIMEOUT_MS);
+  if (version.code !== 0 || version.timedOut || !agyVersionOk(version.stdout.trim() ? version.stdout : version.stderr)) return { status: 'too_old' };
+  const result = await run(program, AGY_USAGE_ARGS, AGY_USAGE_TIMEOUT_MS);
+  const reading = parseAgyUsage(result.stdout);
+  if (!reading && agyAskedSignIn(result.stderr)) return { status: 'signed_out', evidence: signIn.evidence };
+  if (!reading && agyRanModelTurn(result.stdout)) return { status: 'held', evidence: signIn.evidence };
+  if (!reading) return { status: 'failed' };
+  const windows = orcaWindows(reading);
+  return windows.length > 0 ? { windows, readAt: deps.nowMs } : { status: 'failed' };
+}

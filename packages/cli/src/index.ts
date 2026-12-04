@@ -14,6 +14,7 @@ import {
 import { deviceName, forgetThisComputer, refreshBackgroundJob, runConnect, runDisconnect, type CommandRunner } from './connect.js';
 import { runLive } from './live.js';
 import { RESET_REQUESTS_EVERY_MS, noteResetSwitch, serveResetRequests } from './reset-requests.js';
+import { askAgySwitch } from './agy-switch.js';
 import { networkReason, networkText, type NetworkReason } from './network.js';
 import { CLI_VERSION, UPDATE_CHECK_MS, confirmUpdate, installedCli, readUpdateState, updateCli } from './update.js';
 import { keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, writeSyncState } from './sync-state.js';
@@ -435,6 +436,19 @@ async function collectAndPush(
   io: CliIo,
   live?: { refresh: boolean; memo: LimitsMemo },
 ): Promise<Round> {
+  // Antigravity's limits from agy (#257): the server's latest word on its switch, before a read is due.
+  if (live?.refresh && parsed.push && !parsed.dryRun) {
+    const homeDir = parsed.homeDir ?? os.homedir();
+    await askAgySwitch({
+      base: buildIngestUrl(settings.server).replace(/\/v1\/ingest$/, ''),
+      token: settings.token,
+      homeDir,
+      memo: live.memo,
+      env: homeDir === os.homedir() ? process.env : {},
+      nowMs: Date.now(),
+      fetchImpl: io.fetchImpl,
+    });
+  }
   let bundle = await collectMachine({
     limits: live,
     homeDir: parsed.homeDir,
@@ -475,7 +489,7 @@ async function collectAndPush(
         : bundle.results.some((r) => r.providerId === 'orca' && r.status === 'unavailable')
           ? 'down'
           : 'answered';
-    const kept = keepTokenKeys(bundle.payload, state, orca);
+    const kept = keepTokenKeys(bundle.payload, state, orca, bundle.antigravityKey);
     bundle = { ...bundle, payload: kept.payload };
     const plan = planPush(bundle.payload, state, { target, nowMs: bundle.collectedAt, forceFull: parsed.full });
     // A live round with no new hours sends nothing between limit refreshes (a tool wrote a prompt, not
@@ -766,4 +780,5 @@ export async function runCli(
 
 export { forgetThisComputer } from './connect.js';
 export { noteResetSwitch, serveResetRequests, RESET_REQUESTS_EVERY_MS } from './reset-requests.js';
+export { askAgySwitch } from './agy-switch.js';
 export { ALIVE_EVERY_MS, FULL_RESYNC_MS, MODEL_DAYS_EVERY_MS, keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, type PushPlan, type SyncState } from './sync-state.js';

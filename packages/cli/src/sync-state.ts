@@ -100,6 +100,8 @@ const modelFingerprint = (m: ModelDayTokens) => [m.inputTokens, m.outputTokens, 
 type Snapshot = IngestPayload['snapshots'][number];
 const tokenStream = (s: Snapshot) => [s.providerId, s.sourceType, s.providerGroup ?? ''].join('|');
 const carriesTokens = (s: Snapshot) => Boolean(s.tokens?.length || s.hourlyBuckets?.length);
+/** This PC's Antigravity logs (`tokenStream` of collectors-local antigravity.ts): agy's limits borrow its key (#257). */
+export const ANTIGRAVITY_TOKEN_STREAM = 'antigravity|cli|antigravity';
 
 /**
  * Orca decides whose a PC's tokens are (several Claude accounts share one log folder: "All
@@ -112,6 +114,9 @@ const carriesTokens = (s: Snapshot) => Boolean(s.tokens?.length || s.hourlyBucke
  * back (2026-11-30, item 57). Nor does a tool whose service Orca stopped listing move to the
  * default card when the tool cannot name the account itself: Orca 1.4.280 dropped Antigravity and
  * its tokens left the account's limits card (#257).
+ * A round Orca answered with the account agy is signed in to (`antigravityKey`, where agy's limits
+ * went) files this PC's Antigravity tokens under it too and remembers it: one PC has one agy sign-in,
+ * so its tokens and limits share a card (#257). A round Orca did not answer changes no key (review B-1).
  * shortcut: a PC that really drops to one account keeps "All accounts", and an account removed from
  * Orca keeps its tokens; reconnecting resets both.
  */
@@ -119,14 +124,16 @@ export function keepTokenKeys(
   payload: IngestPayload,
   state: SyncState | null,
   orca: 'answered' | 'down' | 'off',
+  antigravityKey?: string,
 ): { payload: IngestPayload; tokenKeys: Record<string, string> } {
   const remembered = state?.tokenKeys ?? {};
   if (orca === 'off') return { payload, tokenKeys: remembered };
   const listed = new Set(payload.snapshots.filter((s) => s.sourceType === 'orca_plugin').map((s) => s.providerGroup ?? s.providerId));
+  const pinned = (s: Snapshot) => orca === 'answered' && antigravityKey !== undefined && tokenStream(s) === ANTIGRAVITY_TOKEN_STREAM;
   const snapshots = payload.snapshots.flatMap((s): Snapshot[] => {
-    const key = remembered[tokenStream(s)];
+    const key = pinned(s) ? antigravityKey : remembered[tokenStream(s)];
     // The key given now stands when Orca listed the service, or the tool knows its own account.
-    const follow = orca === 'answered' && key !== ALL_ACCOUNTS_KEY && (listed.has(s.providerGroup ?? s.providerId) || s.accountKey !== undefined);
+    const follow = !pinned(s) && orca === 'answered' && key !== ALL_ACCOUNTS_KEY && (listed.has(s.providerGroup ?? s.providerId) || s.accountKey !== undefined);
     if (key === undefined || follow) return [s];
     if (!carriesTokens(s) || key === (s.accountKey ?? '')) return [s];
     const { tokens, hourlyBuckets, modelDays, accountKey: _key, accountLabel: _label, planLabel: _plan, balance: _balance, ...common } = s;

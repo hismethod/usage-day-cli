@@ -383,6 +383,8 @@ export const WidgetProviderViewSchema = z
         deviceQuiet: z.boolean(),
         /** The `notice` on this card is why: an outside change, not the person's connection. */
         noticeId: z.string().min(1).max(80).optional(),
+        /** Antigravity only: whether its owner turned on reading its limits from agy on their PC (#257). */
+        directRead: z.enum(['off', 'on']).optional(),
       })
       .optional(),
     /** A change outside Usage.day this service's limits depend on (`ServiceNoticeSchema`). Only when asked (`notices=1`). */

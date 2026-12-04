@@ -12,12 +12,14 @@ import {
   type ProviderSnapshot,
   type ResetCreditReport,
   type TimezoneOptions,
+  type UsageWindow,
 } from '@ai-usage-widget/core';
 import { collectAntigravityLocal } from './antigravity.js';
 import { collectClaudeCodeLocal, type LocalCollectorOptions } from './claude-code.js';
 import { collectCodexLocal } from './codex.js';
 import { collectGeminiLocal } from './gemini-local.js';
-import { collectOrcaAccounts } from './orca-accounts.js';
+import { readOrcaAccounts } from './orca-accounts.js';
+import { AGY_CONFIRMED_FOR_MS, AGY_READ_EVERY_MS, AGY_SEND_FOR_MS, readAgyState, readAgyUsage, writeAgyState, type AgyUsageDeps, type Probe } from './antigravity-usage.js';
 import { clineTaskDirs, collectClineLocal, collectOpenCodeLocal } from './other-tools.js';
 import {
   claudeConfigs,
@@ -83,12 +85,28 @@ export interface LimitsMemo {
    * the attempts file (codex-reset-credits owedResetAttempts), not here: they outlive the process.
    */
   resetCredit?: { on: boolean; reports?: ResetCreditReport[]; readAt?: number; due?: boolean };
+  /** The account agy is signed in to, as Orca tells it, and whether Orca has Antigravity's limits in hand: same refresh as `orca`. */
+  orcaAntigravity?: { accountKey: string; accountAliases?: string[] };
+  orcaHasAntigravity?: boolean;
+  /**
+   * The server's answer about reading Antigravity's limits from agy (#257), asked just before a read
+   * would be due (cli agy-switch.ts): on from `since`, or off (0), and when it answered. agy runs only
+   * on a fresh "on" (review B1); everything else about it lives in the PC's state file (agy-usage.json).
+   */
+  agy?: { since: number; confirmedAt: number };
 }
 
 export interface LocalCollectionBundle {
   collectedAt: number;
   payload: IngestPayload;
   results: CollectorResult[];
+  /**
+   * The account agy's Antigravity limits went under this round, when one named it (Orca, or the name
+   * given this PC): this PC's Antigravity tokens go under it too (cli keepTokenKeys), so one PC's
+   * tokens and limits share a card (#257). Without one, both go keyless and the server files them on
+   * the card this PC filled before (repository.ts resolveAccounts).
+   */
+  antigravityKey?: string;
 }
 
 export function createAnonymousDeviceId(
@@ -263,15 +281,41 @@ export {
   collectOrcaAccounts,
   isOrcaCliAvailable,
   orcaCliCandidates,
+  orcaAgyAccount,
+  orcaHasAntigravity,
   parseOrcaAccountList,
+  readOrcaAccounts,
   type CollectOrcaAccountsOptions,
 } from './orca-accounts.js';
+export {
+  AGY_CONFIRMED_FOR_MS,
+  AGY_READ_EVERY_MS,
+  AGY_SEND_FOR_MS,
+  AGY_STATUSES,
+  AGY_USAGE_ARGS,
+  agyCandidates,
+  agySignIn,
+  agyVersionOk,
+  parseAgyUsage,
+  readAgyState,
+  readAgyUsage,
+  runAgy,
+  writeAgyState,
+  type AgyRun,
+  type AgyState,
+  type AgyStatus,
+  type AgyUsageDeps,
+  type Probe,
+} from './antigravity-usage.js';
 
 export interface CollectMachineOptions extends CollectAllLocalOptions {
   /** Add the limits of every account Orca knows (default true). */
   includeOrca?: boolean;
   /** Stands in for `orca account list --json` (tests). */
   runOrcaAccountList?: () => Promise<string>;
+  /** Stands in for running agy, and for `security` / `osascript` (tests). */
+  runAgy?: AgyUsageDeps['run'];
+  agyProbe?: Probe;
 }
 
 /**
@@ -294,18 +338,20 @@ export interface CollectMachineOptions extends CollectAllLocalOptions {
  * - A name given by the person (`accountKey`) always wins for the tokens.
  */
 export async function collectMachine(options: CollectMachineOptions = {}): Promise<LocalCollectionBundle> {
-  if (options.includeOrca === false) return collectAllLocal(options);
-
   const memo = options.limits?.memo;
-  const orcaRead =
-    (!options.limits?.refresh && memo?.orca) ||
-    (await collectOrcaAccounts({ nowMs: options.nowMs, runOrcaAccountList: options.runOrcaAccountList }));
-  if (memo) memo.orca = orcaRead;
+  // Orca turned off: no Orca answer, as if it gave nothing (agy can still be asked, #257).
+  const orca =
+    options.includeOrca === false
+      ? { results: [], antigravity: undefined }
+      : !options.limits?.refresh && memo?.orca
+      ? { results: memo.orca, antigravity: memo.orcaAntigravity, hasAntigravity: memo.orcaHasAntigravity }
+      : await readOrcaAccounts({ nowMs: options.nowMs, runOrcaAccountList: options.runOrcaAccountList });
+  if (memo) Object.assign(memo, { orca: orca.results, orcaAntigravity: orca.antigravity, orcaHasAntigravity: orca.hasAntigravity });
   // Orca says only `Team`: Claude Code's own state file says which Team plan (#258).
   const homeDir = options.homeDir ?? os.homedir();
   const env = options.env ?? (path.resolve(homeDir) === path.resolve(os.homedir()) ? process.env : {});
   const plans = teamPlans(options, homeDir, env);
-  const orcaResults = orcaRead.map((r) => (r.snapshot ? { ...r, snapshot: withClaudeTeamPlans([r.snapshot], plans)[0]! } : r));
+  const orcaResults = orca.results.map((r) => (r.snapshot ? { ...r, snapshot: withClaudeTeamPlans([r.snapshot], plans)[0]! } : r));
   const orcaSnapshots = orcaResults.flatMap((r) => (r.snapshot ? [r.snapshot] : []));
   const bundle = await collectAllLocal({
     ...options,
@@ -321,16 +367,82 @@ export async function collectMachine(options: CollectMachineOptions = {}): Promi
     if (accounts.length > 1) return { ...local, accountKey: ALL_ACCOUNTS_KEY, accountLabel: 'All accounts' };
     return accounts[0]!.accountKey ? { ...local, accountKey: accounts[0]!.accountKey } : local;
   };
-  const results = [
-    ...bundle.results.map((r) => (r.snapshot ? { ...r, snapshot: attribute(r.snapshot) } : r)),
-    ...orcaResults,
-  ];
+  // Antigravity's limits from agy, only where Orca has none in hand: one way per round (#257). On a
+  // snapshot of their own (`antigravity_agy`), keyed by the account agy is signed in to and dated by
+  // the reading, so the logs' snapshot keeps its tokens only and a failed read leaves the last value be.
+  const agy = await agyLimits(options, bundle.collectedAt, { has: orca.hasAntigravity === true, account: orca.antigravity });
+  const agyResults: CollectorResult[] = agy
+    ? [
+        {
+          providerId: 'antigravity_agy',
+          sourceType: 'cli',
+          status: 'ok',
+          snapshot: {
+            providerId: 'antigravity_agy',
+            providerGroup: 'antigravity',
+            ...(agy.accountKey ? { accountKey: agy.accountKey } : {}),
+            ...(agy.accountAliases ? { accountAliases: agy.accountAliases } : {}),
+            displayName: 'Antigravity',
+            sourceType: 'cli',
+            windows: agy.windows,
+            updatedAt: agy.readAt,
+          },
+        },
+      ]
+    : [];
+  const results = [...bundle.results.map((r) => (r.snapshot ? { ...r, snapshot: attribute(r.snapshot) } : r)), ...agyResults, ...orcaResults];
   return {
     collectedAt: bundle.collectedAt,
     results,
+    ...(agy?.accountKey ? { antigravityKey: agy.accountKey } : {}),
     payload: IngestPayloadSchema.parse({
       ...bundle.payload,
-      snapshots: [...bundle.payload.snapshots.map(attribute), ...orcaSnapshots],
+      snapshots: results.flatMap((r) => (r.snapshot ? [r.snapshot] : [])),
     }),
   };
+}
+
+/**
+ * agy's reading for this round. Only the live sync reads it (never the one-off `collect`, a connect or
+ * the server), only this machine's own home. A refresh round runs agy on a fresh "on" from the server,
+ * while Orca has none in hand, once AGY_READ_EVERY_MS passed since the last run, which the state file
+ * keeps across restarts and processes (review S2); a state file that cannot be written runs nothing
+ * (review N2). A reading goes under the account it was read for: a name given this PC, else the
+ * account Orca says agy is signed in to, else none, and the server puts it on the card this PC
+ * filled before (one PC has one agy sign-in, #257). It is sent until it is AGY_SEND_FOR_MS old,
+ * through failed reads and restarts (review S4), and not while Orca has it in hand.
+ */
+async function agyLimits(
+  options: CollectMachineOptions,
+  nowMs: number,
+  orca: { has: boolean; account?: { accountKey: string; accountAliases?: string[] } },
+): Promise<{ windows: UsageWindow[]; readAt: number; accountKey?: string; accountAliases?: string[] } | undefined> {
+  const homeDir = options.homeDir ?? os.homedir();
+  if (!options.limits || !(options.liveLimits ?? path.resolve(homeDir) === path.resolve(os.homedir()))) return undefined;
+  const asked = options.limits.memo.agy;
+  let state = readAgyState(homeDir);
+  if (!((asked?.since ?? state.switch?.since ?? 0) > 0)) return undefined;
+  const confirmed = asked !== undefined && asked.since > 0 && nowMs - asked.confirmedAt <= AGY_CONFIRMED_FOR_MS;
+  const due = options.limits.refresh && confirmed && nowMs - (state.lastRunAt ?? 0) >= AGY_READ_EVERY_MS;
+  if (due && !orca.has) {
+    // Written before it runs: a crash mid-read still counts as the run, and no record means no run (review N2).
+    if (!writeAgyState(homeDir, { ...state, lastRunAt: nowMs })) return undefined;
+    const read = await readAgyUsage({ homeDir, nowMs, since: asked.since, env: options.env, run: options.runAgy, probe: options.agyProbe }, state.hold);
+    state = { ...readAgyState(homeDir), lastRunAt: nowMs };
+    const status = 'windows' in read ? 'ok' : read.status;
+    // A status that stays is not news (review N6): its first time is kept, so the server is told once.
+    state.status = status !== 'ok' && state.status?.status === status ? state.status : { status, at: nowMs };
+    if ('windows' in read) {
+      const key = options.accountKey ?? orca.account?.accountKey;
+      state.reading = { windows: read.windows, readAt: read.readAt, ...(key ? { accountKey: key } : {}) };
+      delete state.hold;
+    } else if ((read.status === 'held' || read.status === 'signed_out') && read.evidence) {
+      state.hold = { since: asked.since, evidence: read.evidence, status: read.status };
+    }
+    writeAgyState(homeDir, state);
+  }
+  const r = state.reading;
+  if (!r || orca.has || nowMs - r.readAt >= AGY_SEND_FOR_MS) return undefined;
+  const aliases = r.accountKey && r.accountKey === orca.account?.accountKey ? orca.account.accountAliases : undefined;
+  return { windows: r.windows, readAt: r.readAt, ...(r.accountKey ? { accountKey: r.accountKey } : {}), ...(aliases ? { accountAliases: aliases } : {}) };
 }

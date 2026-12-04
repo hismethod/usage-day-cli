@@ -106,3 +106,10 @@ export const UNKNOWN_MODEL = 'unknown';
 /** The models past a day's busiest MAX_MODELS_PER_DAY - 1, as one. */
 export const OTHER_MODELS = 'other';
 export const MAX_MODELS_PER_DAY = 12;
+
+/**
+ * How a PC's last read of Antigravity's limits through agy went (#257): sent with its question to the
+ * server, shown on the web. `not_found` and `too_old` stay quiet.
+ */
+export const AGY_STATUSES = ['ok', 'signed_out', 'keychain_locked', 'cannot_check', 'held', 'failed', 'not_found', 'too_old'] as const;
+export type AgyStatus = (typeof AGY_STATUSES)[number];
