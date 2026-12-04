@@ -183,6 +183,15 @@ export function quotaViews(summary: WidgetSummaryResponse): WidgetProviderView[]
   return summary.providers.filter((p) => p.primaryWindow !== null);
 }
 
+/**
+ * The services with a card but no limit on it (tokens only), each named once, for the line that
+ * says which limits have not come in (#289): `Antigravity`, `Claude, Antigravity`.
+ */
+export function servicesWithoutLimits(providers: readonly WidgetProviderView[], lang: 'ko' | 'en'): string {
+  const names = [...new Set(providers.filter((p) => p.primaryWindow === null).map((p) => p.displayName))];
+  return lang === 'en' ? new Intl.ListFormat('en', { type: 'conjunction' }).format(names) : names.join(', ');
+}
+
 const MAX_EXTRA = 4;
 
 /** The per-model limits there is room for (core `cardModelLimits`): the least left, in the order received, by name. */

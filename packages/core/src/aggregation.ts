@@ -1604,6 +1604,23 @@ export function planHasNoWeekLimit(view: Pick<WidgetProviderView, 'providerGroup
   return view.providerGroup === 'grok';
 }
 
+/**
+ * ChatGPT hands every limit the account has in each reading, an unused one too (Codex, chatgpt.com
+ * and Orca alike): a Plus account always comes with both. One whose reading holds the week alone
+ * (Pro, #288) has no 5-hour limit.
+ */
+function readsWeekAlone(view: Pick<WidgetProviderView, 'windows' | 'providerGroup'>): boolean {
+  return view.providerGroup === 'chatgpt' && quotaWindow(view, 'week') !== null;
+}
+
+/**
+ * Whether a limit read as not started speaks for now: only while the card's limits keep coming.
+ * Once they stop (#257), its 0% is as old as the windows beside it and is drawn grey like them.
+ */
+export function limitsFresh(view: Pick<WidgetProviderView, 'windows' | 'limitsStopped'>): boolean {
+  return !view.limitsStopped && !view.windows.some((w) => w.windowStatus === 'stale');
+}
+
 /** What a card shows for one limit: a reading, a window that has not started (0%), or no such limit. */
 export type QuotaReading =
   | { kind: 'window'; win: EvaluatedUsageWindow }
@@ -1621,7 +1638,7 @@ export function readQuota(
 ): QuotaReading {
   const win = quotaWindow(view, basis);
   if (win) return { kind: 'window', win };
-  const none = basis === 'session' ? planHasNoSessionLimit(view) : planHasNoWeekLimit(view);
+  const none = basis === 'session' ? planHasNoSessionLimit(view) || readsWeekAlone(view) : planHasNoWeekLimit(view);
   return none ? { kind: 'no_limit' } : { kind: 'not_started' };
 }
 

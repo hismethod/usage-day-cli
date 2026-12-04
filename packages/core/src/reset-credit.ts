@@ -5,7 +5,7 @@
  * server keeps it as the request's key, and the PC hands the same id to Codex as the idempotency key.
  * A repeated tap, a retried request or a redelivery therefore asks Codex for the same one use.
  */
-import { readQuota, type QuotaBasis } from './aggregation.js';
+import { quotaWindow, readQuota, type QuotaBasis } from './aggregation.js';
 import { projectedFullAt, type ForecastPoint } from './limit-forecast.js';
 import type { WidgetProviderView } from './schemas.js';
 
@@ -214,7 +214,11 @@ export function resetCreditsOnCard(
   if (view.staleSince !== null || !view.list) return 0;
   const shown = (basis === 'both' ? (['session', 'week'] as const) : [basis]).flatMap((b) => {
     const reading = readQuota(card, b);
-    return reading.kind === 'window' ? [reading.win.key] : reading.kind === 'not_started' ? [b === 'session' ? 'session_5h' : 'weekly_7d'] : [];
+    if (reading.kind === 'window') return [reading.win.key];
+    if (reading.kind === 'not_started') return [b === 'session' ? 'session_5h' : 'weekly_7d'];
+    // A plan without the 5 hours shows its week on the card's line instead (#288).
+    const week = b === 'session' ? quotaWindow(card, 'week') : null;
+    return week ? [week.key] : [];
   });
   const refilled = shown.some((key) => FULL_RESET_LIMITS.includes(key));
   return view.list.filter((row) => refilled && row.scope?.kind === 'weekly_and_5h' && (row.expiresAt === null || row.expiresAt > nowMs)).length;
