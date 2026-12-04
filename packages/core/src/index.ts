@@ -21,3 +21,4 @@ export * from './reset-credit.js';
 export * from './dashboard.js';
 export * from './dashboard-view.js';
 export * from './model-names.js';
+export * from './heard.js';
