@@ -1642,6 +1642,24 @@ export function readQuota(
   return none ? { kind: 'no_limit' } : { kind: 'not_started' };
 }
 
+/** The used share at which the limit a card does not follow is said under its name (#290): the alert record's 85%. */
+export const OTHER_LIMIT_NEAR_PERCENT = 85;
+
+/**
+ * The other limit of a card, when it is the one about to stop the account (#290): 85% used or more, or
+ * used up, and not past its reset. The card's ring and number keep the viewer's basis; this only adds a
+ * line under the name (`주간 99% · 12월 7일 리셋`). A plan without the basis limit already names the
+ * other on that line, so then nothing.
+ */
+export function otherLimitNear(
+  view: Pick<WidgetProviderView, 'windows' | 'providerGroup' | 'planLabel'>,
+  basis: QuotaBasis,
+): EvaluatedUsageWindow | null {
+  if (readQuota(view, basis).kind === 'no_limit') return null;
+  const other = quotaWindow(view, basis === 'session' ? 'week' : 'session');
+  return other && other.windowStatus !== 'reset_elapsed' && other.usedPercent >= OTHER_LIMIT_NEAR_PERCENT ? other : null;
+}
+
 /**
  * What can be told of why a card's limits stopped (#257), for the screens' one sentence: the source
  * alone stopped (Orca no longer gives them, the PC or the phone cannot read them, the browser does

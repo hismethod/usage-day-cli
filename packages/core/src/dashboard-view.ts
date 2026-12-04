@@ -1,5 +1,5 @@
 import type { DashboardAccount, DashboardPeriod, DashboardPeriodName, DashboardPoint, DashboardResponse } from './dashboard.js';
-import { OTHER_MODELS } from './vocabulary.js';
+import { OTHER_MODELS, UNKNOWN_MODEL } from './vocabulary.js';
 
 // 사용 기록 as every screen reads it (#254, #261): the web and the phone app draw the same numbers.
 // Words stay with each screen; docs/design/web-dashboard/README.md has the layout and the copy.
@@ -69,11 +69,16 @@ export function dashboardShare(part: number, whole: number): string {
 /**
  * By model: the top four and 그 밖 (OTHER_MODELS), or up to five as they are (a 그 밖 of one model
  * says nothing). Only tokens whose model is known: `model: null` is a collector from before #252.
+ * 알 수 없음 (UNKNOWN_MODEL, a log that named no model) is not a model: it goes last, after 그 밖, and
+ * alone it makes no list at all (#297).
  */
 export function dashboardModelRows(p: DashboardPeriod): Array<{ model: string; totalTokens: number }> {
   const known = p.models.filter((m): m is typeof m & { model: string } => m.model !== null).map(({ model, totalTokens }) => ({ model, totalTokens }));
-  if (known.length <= 5) return known;
-  return [...known.slice(0, 4), { model: OTHER_MODELS, totalTokens: known.slice(4).reduce((n, m) => n + m.totalTokens, 0) }];
+  const named = known.filter((m) => m.model !== UNKNOWN_MODEL);
+  if (named.length === 0) return [];
+  const unknown = known.filter((m) => m.model === UNKNOWN_MODEL);
+  const rows = named.length <= 5 ? named : [...named.slice(0, 4), { model: OTHER_MODELS, totalTokens: named.slice(4).reduce((n, m) => n + m.totalTokens, 0) }];
+  return [...rows, ...unknown];
 }
 
 /** By account: each service with its accounts, the busiest service first and, within one, the busiest account. */
@@ -104,3 +109,22 @@ export function dashboardModelsSince(history: DashboardResponse, p: DashboardPer
 
 /** One account in all: 계정별 steps aside and 모델별 takes the width (judged on 30 days, so a switch never moves it). */
 export const dashboardSingleAccount = (history: DashboardResponse) => history.periods['30d'].accounts.length <= 1;
+
+/**
+ * One account's 7일 and 30일 as 사용 기록 counts them (the viewer's days, every PC's stored hours), so an
+ * account's detail says the same number as 사용 기록's 계정별 (#298): the PC's own count is as of its
+ * last sync, on a rolling window. Only the periods that list the account; the caller keeps its own otherwise.
+ */
+export function dashboardAccountTokens(
+  history: DashboardResponse | null | undefined,
+  view: { providerGroup: string; accountKey?: string | undefined },
+): Partial<Record<'7d' | '30d', number>> {
+  if (!history) return {};
+  const key = (k: string | undefined) => (k === undefined || k === 'default' ? '' : k);
+  const out: Partial<Record<'7d' | '30d', number>> = {};
+  for (const p of ['7d', '30d'] as const) {
+    const found = history.periods[p]?.accounts.find((a) => a.providerGroup === view.providerGroup && key(a.accountKey) === key(view.accountKey));
+    if (found) out[p] = found.totalTokens;
+  }
+  return out;
+}

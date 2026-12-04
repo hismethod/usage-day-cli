@@ -1,4 +1,5 @@
 import { DEFAULT_ACCOUNT_KEY, resolveProviderGroup, type HourlyTokenBucket, type SourceType } from './schemas.js';
+import { modelBaseId } from './model-names.js';
 import {
   countedOnce,
   formatLocalDateKey,
@@ -133,7 +134,9 @@ export function buildDashboard(
   for (const m of modelRows) {
     const at = `${sourceOf(m)}\n${m.period}`;
     const models = modelsAt.get(at) ?? new Map<string, number>();
-    modelsAt.set(at, models.set(m.model, (models.get(m.model) ?? 0) + m.totalTokens));
+    // One model whatever effort it ran at (#297).
+    const model = modelBaseId(m.model);
+    modelsAt.set(at, models.set(model, (models.get(model) ?? 0) + m.totalTokens));
   }
   const periodOf = (b: StoredHourlyBucketRecord) => {
     const day = new Date(b.bucket.hourStartMs).toISOString().slice(0, 10);
