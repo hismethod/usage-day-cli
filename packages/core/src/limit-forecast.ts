@@ -57,14 +57,27 @@ export function forecastStep(
   if (age <= 0) return { basis, fullAt: null };
   const slope = (reading.usedPercent - basis.percent) / age;
   const next = age > LIMIT_FORECAST.basisMaxMs ? { percent: basis.percent + slope * (age - LIMIT_FORECAST.basisMinMs), at: reading.at - LIMIT_FORECAST.basisMinMs } : basis;
-  return { basis: next, fullAt: fullAt(reading, age, slope, nowMs) };
+  return { basis: next, fullAt: recordedFullAt(projectedFullAt(basis, reading), reading, nowMs) };
 }
 
-function fullAt(reading: ForecastReading, age: number, slope: number, nowMs: number): number | null {
+/**
+ * When the line from `basis` through `reading` reaches 100%, unrounded: the reading's own time once it
+ * is full; null with under `basisMinMs` of readings, no rise, no reset, or not before the reset. The
+ * lock-screen card (#243, server live-activity.ts) judges by this with no lead window.
+ */
+export function projectedFullAt(basis: ForecastPoint, reading: ForecastReading): number | null {
+  if (reading.usedPercent >= 100) return reading.at;
+  const age = reading.at - basis.at;
+  if (age < LIMIT_FORECAST.basisMinMs || reading.usedPercent <= basis.percent || reading.resetsAt === null) return null;
+  const at = reading.at + ((100 - reading.usedPercent) * age) / (reading.usedPercent - basis.percent);
+  return at < reading.resetsAt ? at : null;
+}
+
+/** The record's forecast: a fresh reading, not yet full, 30–50 minutes ahead, told to the ten minutes. */
+function recordedFullAt(at: number | null, reading: ForecastReading, nowMs: number): number | null {
   const F = LIMIT_FORECAST;
-  if (age < F.basisMinMs || slope <= 0 || reading.usedPercent >= 100 || reading.resetsAt === null || nowMs - reading.at > F.freshMs) return null;
-  const at = reading.at + (100 - reading.usedPercent) / slope;
+  if (at === null || reading.usedPercent >= 100 || nowMs - reading.at > F.freshMs) return null;
   const lead = at - nowMs;
-  if (at >= reading.resetsAt || lead < F.leadMinMs || lead > F.leadMaxMs) return null;
+  if (lead < F.leadMinMs || lead > F.leadMaxMs) return null;
   return Math.round(at / F.roundMs) * F.roundMs;
 }
