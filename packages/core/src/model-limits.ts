@@ -52,6 +52,9 @@ export function resetMs(value: unknown): number | null {
   return null;
 }
 
+/** `Claude and GPT 7d` → `claude_and_gpt_7d`, the part of a per-model limit's key after `model_bucket:`. */
+const slugOf = (label: string) => label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+
 /** `<name> <period>` as a window keyed `model_bucket:<slug>`, or null when the name or number is unusable. */
 export function modelLimitWindow(
   name: unknown,
@@ -63,7 +66,7 @@ export function modelLimitWindow(
   const clean = name.trim().replace(/\s+/g, ' ');
   if (!SAFE_NAME.test(clean) || ID_LIKE.test(clean)) return null;
   const label = period ? `${clean} ${period}` : clean;
-  const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const slug = slugOf(label);
   if (!slug) return null;
   return {
     key: `model_bucket:${slug}`,
@@ -74,6 +77,8 @@ export function modelLimitWindow(
 }
 
 const PERIOD_SUFFIX = / (5h|7d|30d)$/;
+/** The 5 hours (Grok's 2), the week and the month: the limits every card has a column for. */
+const STANDARD_KEY = /^(session_\d{1,2}h|weekly_7d|monthly_30d)$/;
 
 /**
  * The model a service ties its 5-hour, weekly or monthly limit to, by the service's own name:
@@ -81,8 +86,19 @@ const PERIOD_SUFFIX = / (5h|7d|30d)$/;
  * for an account-wide limit (`5h`, `7d`) and for per-model buckets, which carry their name already.
  */
 export function limitModel(win: Pick<UsageWindow, 'key' | 'label'>): string | undefined {
-  if (!/^(session_\d{1,2}h|weekly_7d|monthly_30d)$/.test(win.key)) return undefined;
+  if (!STANDARD_KEY.test(win.key)) return undefined;
   return /^(.+) (\d{1,2}h|7d|30d)$/.exec(win.label)?.[1];
+}
+
+/** The model any limit is for (`Gemini` for both `Gemini 7d` kinds), none for the account's own 5 hours, week and month. */
+function modelOf(win: Pick<UsageWindow, 'key' | 'label'>): string | undefined {
+  return STANDARD_KEY.test(win.key) ? limitModel(win) : win.label.replace(PERIOD_SUFFIX, '');
+}
+
+/** 0 for the 5 hours (or 2), 1 for the week, 2 for the month, 3 for a limit that names no period. */
+function periodPlace(win: Pick<UsageWindow, 'key' | 'label'>): number {
+  const period = win.key.startsWith('session_') ? '5h' : win.key === 'weekly_7d' ? '7d' : win.key === 'monthly_30d' ? '30d' : PERIOD_SUFFIX.exec(win.label)?.[1];
+  return period === '5h' ? 0 : period === '7d' ? 1 : period === '30d' ? 2 : 3;
 }
 
 /**
@@ -99,6 +115,25 @@ const OWN_FAMILY: Readonly<Record<string, string>> = { antigravity: 'Gemini', ge
 export function ownModelRank(group: string, name: string | undefined): number {
   const family = OWN_FAMILY[group];
   return family && name && (name === family || name.startsWith(`${family} `)) ? 0 : 1;
+}
+
+/**
+ * The one order an account's limits are listed in on every screen (#269): the account's own 5 hours,
+ * week and month first, then each model's limits together (5 hours, week, month), the service's own
+ * family first (Antigravity's Gemini) and the rest by name. Orca fills Antigravity's 5-hour and
+ * weekly slots with whichever model group it likes, so ordering by key mixed the models.
+ */
+export function compareLimits(group: string) {
+  return (a: Pick<UsageWindow, 'key' | 'label'>, b: Pick<UsageWindow, 'key' | 'label'>): number => {
+    const [ma, mb] = [modelOf(a), modelOf(b)];
+    return (
+      Number(ma !== undefined) - Number(mb !== undefined) ||
+      ownModelRank(group, ma) - ownModelRank(group, mb) ||
+      slugOf(ma ?? '').localeCompare(slugOf(mb ?? '')) ||
+      periodPlace(a) - periodPlace(b) ||
+      a.key.localeCompare(b.key)
+    );
+  };
 }
 
 /**

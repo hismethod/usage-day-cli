@@ -22,7 +22,7 @@ import {
   type WidgetSummaryResponse,
   type WindowStatus,
 } from './schemas.js';
-import { ID_LIKE, modelLimitName, ownModelRank } from './model-limits.js';
+import { compareLimits, ID_LIKE, modelLimitName } from './model-limits.js';
 import { isSensitiveDataFree } from './privacy.js';
 import { MAX_MODELS_PER_DAY, MODEL_NAME, OTHER_MODELS, UNKNOWN_MODEL } from './vocabulary.js';
 
@@ -1294,17 +1294,7 @@ export function buildMergedWidgetSummary(
       }
     }
 
-    const mergedWindows = [...chosenWindowsByKey.values()]
-      .map((entry) => entry.evaluated)
-      .sort((a, b) => {
-        const ia = WINDOW_ORDER.indexOf(windowRankKey(a.key));
-        const ib = WINDOW_ORDER.indexOf(windowRankKey(b.key));
-        if (ia !== -1 && ib !== -1) return ia - ib;
-        if (ia !== -1) return -1;
-        if (ib !== -1) return 1;
-        // Per-model limits: the service's own models first (Antigravity's Gemini), then by key.
-        return ownModelRank(group, a.label) - ownModelRank(group, b.label) || a.key.localeCompare(b.key);
-      });
+    const mergedWindows = [...chosenWindowsByKey.values()].map((entry) => entry.evaluated).sort(compareLimits(group));
 
     // Merge tokens across sources respecting multi-device deduplication policy:
     // - Additive sources (cli, orca_plugin): include every device's tokens
