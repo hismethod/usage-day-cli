@@ -319,6 +319,38 @@ export const ProviderSourceDetailSchema = z
 
 export type ProviderSourceDetail = z.infer<typeof ProviderSourceDetailSchema>;
 
+/**
+ * Words in both languages the screens can show: a server-written notice comes in both, the screen
+ * picks. Each string stays within the summary's 200-character guard (privacy.ts); a longer text is sentences.
+ */
+const BothLanguagesSchema = z.object({ ko: z.string().min(1).max(200), en: z.string().min(1).max(200) });
+const SentencesSchema = z.object({ ko: z.array(z.string().min(1).max(200)).min(1).max(6), en: z.array(z.string().min(1).max(200)).min(1).max(6) });
+
+/**
+ * A change outside Usage.day that a service's limits depend on (#257: Orca and Google's Antigravity
+ * terms), written in the server's code and sent with the cards of that service, so a new one needs a
+ * server deploy only. Not strict, here and in `limitsStopped`: keys a later server adds are dropped by
+ * an older app instead of refusing the whole summary.
+ */
+export const ServiceNoticeSchema = z.object({
+  id: z.string().min(1).max(80),
+  /** One line under a card whose limits this change stopped. */
+  short: BothLanguagesSchema,
+  title: BothLanguagesSchema,
+  /** Sentences, shown as one paragraph. */
+  body: SentencesSchema,
+  /** What the person can do about it. */
+  todo: BothLanguagesSchema.optional(),
+  /** Where it is written: the change itself, the terms. */
+  links: z.array(z.object({ label: BothLanguagesSchema, url: z.string().url().max(300) })).max(6),
+  /** A control the screens know (`antigravity-direct`); one they do not know is left out. */
+  action: z.string().min(1).max(40).optional(),
+  /** This person closed it: its box stays closed; the card's line about the stop and what to do stay. */
+  dismissed: z.boolean().optional(),
+});
+
+export type ServiceNotice = z.infer<typeof ServiceNoticeSchema>;
+
 export const WidgetProviderViewSchema = z
   .object({
     providerId: ProviderIdSchema,
@@ -337,6 +369,24 @@ export const WidgetProviderViewSchema = z
     windowStatus: WindowStatusSchema.nullable(),
     primaryWindow: PrimaryWindowViewSchema.nullable(),
     sources: z.array(ProviderSourceDetailSchema).max(50),
+    /**
+     * The card's limits stopped coming (#257): its newest limit reading is past the stale line. Only
+     * when asked (`/v1/summary?limitsStopped=1`): the app's strict parser in 1.1.x refuses an unknown key.
+     */
+    limitsStopped: z
+      .object({
+        /** When that last reading was taken: nothing newer since. */
+        since: z.number().int().positive(),
+        /** What sent it (Orca, the PC, the browser extension, the phone). */
+        sourceType: SourceTypeSchema,
+        /** The device that sent it has sent nothing at all since (off, asleep, disconnected), rather than this source alone stopping. */
+        deviceQuiet: z.boolean(),
+        /** The `notice` on this card is why: an outside change, not the person's connection. */
+        noticeId: z.string().min(1).max(80).optional(),
+      })
+      .optional(),
+    /** A change outside Usage.day this service's limits depend on (`ServiceNoticeSchema`). Only when asked (`notices=1`). */
+    notice: ServiceNoticeSchema.optional(),
   })
   .strict();
 

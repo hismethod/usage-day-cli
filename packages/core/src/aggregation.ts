@@ -1017,6 +1017,8 @@ export interface BuildMergedSummaryOptions extends TimezoneOptions {
   hideCost?: boolean;
   /** Adds `apiCostByGroup` to each day (the share card; only clients that know the key ask). */
   costByGroup?: boolean;
+  /** Adds `limitsStopped` to a card whose limits stopped coming (#257; only clients that know the key ask). */
+  limitsStopped?: boolean;
 }
 
 /** Every stored hour counted once: a PC's own logs add up across devices; an account-wide source (an API key) counts its biggest reading per hour. */
@@ -1144,6 +1146,11 @@ export function buildMergedWidgetSummary(
   const oneKey = poolUnattributedLogs(once.records, once.buckets);
   records = oneKey.records;
   const hourlyBuckets = options.hourlyBuckets ? oneKey.buckets : undefined;
+  // When each device last sent anything (the server's receipt; a PC log's own time is its last use).
+  const deviceSeenAt = new Map<string, number>();
+  for (const r of options.limitsStopped ? records : []) {
+    deviceSeenAt.set(r.deviceId, Math.max(deviceSeenAt.get(r.deviceId) ?? 0, r.ingestedAt ?? r.snapshot.updatedAt));
+  }
 
   // Step 1: Deduplicate identical (deviceId, providerId, sourceType, account) keeping newest updatedAt
   const dedupedByKey = new Map<string, StoredDeviceSnapshot>();
@@ -1343,8 +1350,8 @@ export function buildMergedWidgetSummary(
       staleThresholdMs,
     });
 
-    const primarySource =
-      sourceDetails.find((s) => s.windows.length > 0) ?? newestSource;
+    const limitsSource = sourceDetails.find((s) => s.windows.length > 0);
+    const primarySource = limitsSource ?? newestSource;
 
     const cardWindowStatus: WindowStatus | null = primaryWindow
       ? primaryWindow.windowStatus
@@ -1380,6 +1387,16 @@ export function buildMergedWidgetSummary(
       windowStatus: cardWindowStatus,
       primaryWindow,
       sources: sourceDetails,
+      // Tokens can keep a card fresh while its limits stopped: say since when, and whether the device went quiet or only that source.
+      ...(options.limitsStopped && limitsSource?.isStale
+        ? {
+            limitsStopped: {
+              since: limitsSource.updatedAt,
+              sourceType: limitsSource.sourceType,
+              deviceQuiet: nowMs - (deviceSeenAt.get(limitsSource.deviceId) ?? 0) >= staleThresholdMs,
+            },
+          }
+        : {}),
     });
   }
 
@@ -1602,6 +1619,20 @@ export function readQuota(
   if (win) return { kind: 'window', win };
   const none = basis === 'session' ? planHasNoSessionLimit(view) : planHasNoWeekLimit(view);
   return none ? { kind: 'no_limit' } : { kind: 'not_started' };
+}
+
+/**
+ * What can be told of why a card's limits stopped (#257), for the screens' one sentence: the source
+ * alone stopped (Orca no longer gives them, the PC or the phone cannot read them, the browser does
+ * not send them), or the device that sent them sent nothing at all since.
+ */
+export type LimitsStopReason = 'orca' | 'pc' | 'browser' | 'phone' | 'pc_quiet' | 'browser_quiet' | 'phone_quiet' | 'other';
+
+export function limitsStopReason(stop: NonNullable<WidgetProviderView['limitsStopped']>): LimitsStopReason {
+  const where = { cli: 'pc', orca_plugin: 'pc', extension: 'browser', mobile_webview: 'phone', api_key: null }[stop.sourceType];
+  if (!where) return 'other';
+  if (stop.deviceQuiet) return `${where}_quiet` as LimitsStopReason;
+  return stop.sourceType === 'orca_plugin' ? 'orca' : (where as LimitsStopReason);
 }
 
 /** Stable identity of a card: its service plus, when it has one, the account. */

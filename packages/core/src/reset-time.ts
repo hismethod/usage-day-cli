@@ -83,6 +83,19 @@ export function resetBody(at: number, now: number, lang: 'ko' | 'en'): string {
 }
 
 /**
+ * A past moment nothing has changed since (#257): the time today (`오후 3:20` / `3:20 PM`), else the
+ * date (`11월 30일` / `Nov 30`), or with weekday and time when `withTime` (`11월 30일(월) 오후 7:59`).
+ */
+export function formatSince(at: number, now: number, lang: 'ko' | 'en', withTime = false): string {
+  const p = resetAtParts(at, now, lang);
+  if (p.days === 0) return p.time;
+  if (withTime) return lang === 'en' ? `${p.day}, ${p.time}` : `${p.day} ${p.time}`;
+  const d = new Date(at);
+  // A no-break space: a wrapping line never leaves the day alone (`Nov` / `30`).
+  return lang === 'ko' ? `${d.getMonth() + 1}월\u00a0${d.getDate()}일` : `${EN_MONTHS[d.getMonth()]}\u00a0${d.getDate()}`;
+}
+
+/**
  * The short forms for a narrow place, longest first, to take the first that fits: under 24 hours
  * the time alone (`오후 3:00`, `오전 12:30` past midnight); further, the date with the time, then the
  * date alone (`12월 1일(화)`): a far reset always keeps its date.

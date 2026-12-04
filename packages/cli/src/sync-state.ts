@@ -109,8 +109,11 @@ const carriesTokens = (s: Snapshot) => Boolean(s.tokens?.length || s.hourlyBucke
  * the tool's own limits stay on its login's card. A sync where Orca answered records its keys,
  * except that a log once filed under "All accounts" stays there: Orca leaves out an account whose
  * limits did not load this time, and "one account" would move the PC's whole history to it and
- * back (2026-11-30, item 57).
- * shortcut: a PC that really drops to one account keeps "All accounts"; reconnecting resets it.
+ * back (2026-11-30, item 57). Nor does a tool whose service Orca stopped listing move to the
+ * default card when the tool cannot name the account itself: Orca 1.4.280 dropped Antigravity and
+ * its tokens left the account's limits card (#257).
+ * shortcut: a PC that really drops to one account keeps "All accounts", and an account removed from
+ * Orca keeps its tokens; reconnecting resets both.
  */
 export function keepTokenKeys(
   payload: IngestPayload,
@@ -119,9 +122,12 @@ export function keepTokenKeys(
 ): { payload: IngestPayload; tokenKeys: Record<string, string> } {
   const remembered = state?.tokenKeys ?? {};
   if (orca === 'off') return { payload, tokenKeys: remembered };
+  const listed = new Set(payload.snapshots.filter((s) => s.sourceType === 'orca_plugin').map((s) => s.providerGroup ?? s.providerId));
   const snapshots = payload.snapshots.flatMap((s): Snapshot[] => {
     const key = remembered[tokenStream(s)];
-    if (key === undefined || (orca === 'answered' && key !== ALL_ACCOUNTS_KEY)) return [s];
+    // The key given now stands when Orca listed the service, or the tool knows its own account.
+    const follow = orca === 'answered' && key !== ALL_ACCOUNTS_KEY && (listed.has(s.providerGroup ?? s.providerId) || s.accountKey !== undefined);
+    if (key === undefined || follow) return [s];
     if (!carriesTokens(s) || key === (s.accountKey ?? '')) return [s];
     const { tokens, hourlyBuckets, modelDays, accountKey: _key, accountLabel: _label, planLabel: _plan, balance: _balance, ...common } = s;
     const tokensOnly: Snapshot = {

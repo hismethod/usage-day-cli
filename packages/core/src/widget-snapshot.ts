@@ -218,7 +218,8 @@ function quotaItem(view: WidgetProviderView, all: readonly WidgetProviderView[],
     ...(alias ? { alias } : {}),
     ...secondFields,
     ...(extra.length > 0 ? { extra } : {}),
-    updatedAt: view.updatedAt,
+    // The limits' own reading: fresh tokens on the same card must not draw stopped limits as live (#257).
+    updatedAt: view.limitsStopped?.since ?? view.updatedAt,
   };
   if (reading.kind === 'no_limit') return { ...base, unlimited: true, windowLabel: basis === 'week' ? '7d' : '5h' };
   // Nothing open yet is a true 0% used.
