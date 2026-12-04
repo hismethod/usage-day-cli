@@ -53,6 +53,16 @@ export function formatResetAt(at: number, now: number, lang: 'ko' | 'en'): strin
   return lang === 'en' && p.days > 1 ? `${p.day}, ${p.time}` : `${p.day} ${p.time}`;
 }
 
+/**
+ * When something lapses, to the minute as the bars' resets read (`오늘 오후 3:40`, `내일 오전 7:40`,
+ * `12월 13일(토) 오전 7:40`), English mid-sentence (`today 3:40 PM`, `Sat, Dec 13, 7:40 AM`): a date alone
+ * reads as the whole of that day, which a credit lapsing at 7:40 is not.
+ */
+export function expiryMoment(at: number, now: number, lang: 'ko' | 'en'): string {
+  const p = resetAtParts(at, now, lang);
+  return lang === 'en' && (p.days === 0 || p.days === 1) ? `${p.day.toLowerCase()} ${p.time}` : formatResetAt(at, now, lang);
+}
+
 /** The sentence, for a wide line: `오늘 오후 3:00 리셋` / `Resets today 3:00 PM`, `Resets Tue, Dec 1, 3:00 PM`. */
 export function resetAtSentence(at: number, now: number, lang: 'ko' | 'en'): string {
   const p = resetAtParts(at, now, lang);

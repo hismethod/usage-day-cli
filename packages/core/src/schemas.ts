@@ -230,6 +230,16 @@ export const CollectorResultSchema = z
 export type CollectorResult = z.infer<typeof CollectorResultSchema>;
 
 /** A Codex account's reset credits as its PC read them (core reset-credit.ts). Numbers and a hash only. */
+export const ResetCreditItemSchema = z
+  .object({
+    expiresAt: z.number().int().positive().nullable(),
+    // Codex's display title for it (English), e.g. "Full reset (Weekly + 5 hr)": what it resets.
+    title: z.string().min(1).max(80).nullable(),
+    description: z.string().min(1).max(160).nullable().optional(),
+    type: z.enum(['codex', 'unknown']),
+  })
+  .strict();
+
 export const ResetCreditReportSchema = z
   .object({
     providerGroup: z.literal('chatgpt'),
@@ -239,6 +249,7 @@ export const ResetCreditReportSchema = z
     checkedAt: z.number().int().positive(),
     // A hash (core deriveAccountKey of `chatgpt-user:<id>`), never the id itself.
     userKey: z.string().regex(/^acct-[0-9a-f]{8}$/, 'userKey must be a hash').optional(),
+    list: z.array(ResetCreditItemSchema).max(50).optional(),
   })
   .strict();
 

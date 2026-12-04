@@ -5,7 +5,9 @@
  * server keeps it as the request's key, and the PC hands the same id to Codex as the idempotency key.
  * A repeated tap, a retried request or a redelivery therefore asks Codex for the same one use.
  */
+import { readQuota, type QuotaBasis } from './aggregation.js';
 import { projectedFullAt, type ForecastPoint } from './limit-forecast.js';
+import type { WidgetProviderView } from './schemas.js';
 
 /** Only Codex (the `chatgpt` card) has reset credits a PC can read and use (Claude's are on claude.ai only). */
 export const RESET_CREDIT_GROUP = 'chatgpt';
@@ -56,6 +58,19 @@ export function resetRequestLive(req: { status: ResetRequestStatus; createdAt: n
   return req.status === 'sent' || (req.status === 'pending' && nowMs - req.createdAt < RESET_DELIVER_MS);
 }
 
+/**
+ * One available credit as Codex lists it: when it lapses (null: it does not) and what it resets, in
+ * Codex's own title (English, e.g. "Full reset (Weekly + 5 hr)") and its kind.
+ */
+export interface ResetCreditItem {
+  expiresAt: number | null;
+  title: string | null;
+  /** Codex's line about it (e.g. that it was a free grant): not what it resets, so only a hover shows it. */
+  description?: string | null;
+  /** `codex`: Codex's usage limits (`codexRateLimits`); any other kind Codex names is `unknown`. */
+  type: 'codex' | 'unknown';
+}
+
 /** One Codex account's reset credits, as its PC read them (also the `resetCredits[]` of an ingest). */
 export interface ResetCreditReport {
   providerGroup: typeof RESET_CREDIT_GROUP;
@@ -69,6 +84,11 @@ export interface ResetCreditReport {
    * account for everyone in it, so the PC also checks the person before spending one.
    */
   userKey?: string;
+  /**
+   * The available ones one by one, when Codex lists them. Codex may cap the list, so it can be shorter
+   * than `available`. A PC from before it sends none: the screens show the count and `expiresAt` as before.
+   */
+  list?: ResetCreditItem[];
 }
 
 /** What `GET /v1/reset-credits` says per account. */
@@ -94,9 +114,32 @@ export type ResetPhase =
   | { kind: 'applying' }
   | { kind: 'result'; result: ResetOutcome | 'undelivered' | 'no_answer' | 'unconfirmed' };
 
+/** What a credit resets, for a screen to word: Codex's full reset, its limits in general, or Codex's own title as given. */
+export type ResetCreditScope = { kind: 'weekly_and_5h' } | { kind: 'codex' } | { kind: 'title'; text: string };
+
+/** The title Codex gives its reset credits (2026-12-04, both roads): the weekly and 5-hour limits together. */
+const FULL_RESET_TITLE = /^full reset \(weekly \+ 5 ?hrs?\)$/i;
+
+export function resetCreditScope(item: ResetCreditItem): ResetCreditScope | null {
+  const title = item.title?.trim();
+  if (title && FULL_RESET_TITLE.test(title)) return { kind: 'weekly_and_5h' };
+  // A title Codex words otherwise is shown as Codex wrote it: guessing at its scope could say the wrong limit.
+  if (title) return { kind: 'title', text: title };
+  return item.type === 'codex' ? { kind: 'codex' } : null;
+}
+
 export interface ResetCreditView {
   count: number;
   expiresAt: number | null;
+  /**
+   * Each available credit, soonest to lapse first (no expiry last), when the PC listed them; null otherwise.
+   * `soon`: it lapses within RESET_SUGGEST.expiringWithinMs.
+   */
+  list: Array<{ expiresAt: number | null; scope: ResetCreditScope | null; soon: boolean; description: string | null }> | null;
+  /** How many of `count` the list leaves out (Codex caps it): nothing is known of those. */
+  unlisted: number;
+  /** What every one of them resets, when the list has them all and they agree: said once, and in the confirmation. */
+  scope: ResetCreditScope | null;
   /** When the count was read, if long enough ago to say so. */
   staleSince: number | null;
   phase: ResetPhase;
@@ -124,13 +167,57 @@ export function resetCreditView(entry: ResetCreditEntry, nowMs: number): ResetCr
   } else if (req?.status === 'unconfirmed') {
     if (nowMs - (req.doneAt ?? req.createdAt) < RESET_RESULT_SHOWN_MS) phase = { kind: 'result', result: 'unconfirmed' };
   }
+  const last = (at: number | null) => at ?? Number.MAX_SAFE_INTEGER;
+  const list =
+    // An empty list says nothing about any credit: shown like no list, not as 나머지 N개 under no rows.
+    entry.available > 0 && entry.list?.length
+      ? [...entry.list]
+          .sort((a, b) => last(a.expiresAt) - last(b.expiresAt))
+          .slice(0, entry.available)
+          .map((item) => ({
+            expiresAt: item.expiresAt,
+            scope: resetCreditScope(item),
+            soon: item.expiresAt !== null && item.expiresAt - nowMs < RESET_SUGGEST.expiringWithinMs,
+            description: item.description ?? null,
+          }))
+      : null;
+  const unlisted = list ? entry.available - list.length : 0;
+  const first = list?.[0]?.scope ?? null;
+  const shared = list && unlisted === 0 && first && list.every((row) => JSON.stringify(row.scope) === JSON.stringify(first)) ? first : null;
   return {
     count: entry.available,
     expiresAt: entry.expiresAt,
+    list,
+    unlisted,
+    scope: shared,
     staleSince: nowMs - entry.checkedAt > RESET_CREDITS_STALE_MS ? entry.checkedAt : null,
     phase,
     canUse: entry.available > 0 && !busy,
   };
+}
+
+/** The limits Codex's full reset refills (its title says "Weekly + 5 hr"). */
+const FULL_RESET_LIMITS = ['session_5h', 'weekly_7d'];
+
+/**
+ * How many credits refill what a card shows (`basis`: its one limit; `both`: the detailed card's two
+ * columns), for the card's line (option A). Only credits whose scope is known to cover it and have not
+ * lapsed, from a count read recently: a scope not known, or an old count, stays in the sheet only.
+ */
+export function resetCreditsOnCard(
+  entry: ResetCreditEntry,
+  card: Pick<WidgetProviderView, 'windows' | 'providerGroup' | 'planLabel'>,
+  basis: QuotaBasis | 'both',
+  nowMs: number,
+): number {
+  const view = resetCreditView(entry, nowMs);
+  if (view.staleSince !== null || !view.list) return 0;
+  const shown = (basis === 'both' ? (['session', 'week'] as const) : [basis]).flatMap((b) => {
+    const reading = readQuota(card, b);
+    return reading.kind === 'window' ? [reading.win.key] : reading.kind === 'not_started' ? [b === 'session' ? 'session_5h' : 'weekly_7d'] : [];
+  });
+  const refilled = shown.some((key) => FULL_RESET_LIMITS.includes(key));
+  return view.list.filter((row) => refilled && row.scope?.kind === 'weekly_and_5h' && (row.expiresAt === null || row.expiresAt > nowMs)).length;
 }
 
 // ---------------------------------------------------------------- when a card suggests one

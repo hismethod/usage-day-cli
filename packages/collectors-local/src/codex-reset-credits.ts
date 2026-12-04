@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { accountKeyFor, deriveAccountKey, RESET_CREDIT_GROUP, RESET_FRESH_MS, RESET_REDELIVER_MS, type ResetCreditReport, type ResetOutcome } from '@ai-usage-widget/core';
+import { accountKeyFor, deriveAccountKey, isSensitiveDataFree, RESET_CREDIT_GROUP, RESET_FRESH_MS, RESET_REDELIVER_MS, type ResetCreditItem, type ResetCreditReport, type ResetOutcome } from '@ai-usage-widget/core';
 import { codexHome } from './native-limits.js';
 
 /**
@@ -35,6 +35,8 @@ export interface CodexWho {
 export interface CodexCredits extends CodexWho {
   available: number;
   expiresAt: number | null;
+  /** Each available one, when Codex lists them (it may list fewer than `available`). */
+  list?: ResetCreditItem[];
 }
 
 /** The ChatGPT user id as a key: never the id itself. */
@@ -162,6 +164,35 @@ export function defaultRunAppServer(deps: { homeDir: string; env: Record<string,
 
 const isMissingMethod = (err: unknown) => (err as { rpcCode?: number }).rpcCode === -32601;
 
+const parseTime = (value: unknown): number | null => {
+  const ms = typeof value === 'number' ? (value < 1e10 ? value * 1000 : value) : typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : null;
+};
+
+/**
+ * The available ones in Codex's list, each with its expiry, Codex's title (left out when it could not go
+ * up as it is: too long, or anything that looks private) and its kind. No list (`null`): only a count.
+ */
+function listOf(credits: unknown, keys: { expiresAt: string; type: string; codex: string }): ResetCreditItem[] | undefined {
+  if (!Array.isArray(credits)) return undefined;
+  return credits
+    .filter((c): c is Record<string, unknown> => typeof c === 'object' && c !== null && c.status === 'available')
+    // The server takes 50 (core ResetCreditReportSchema): one more would fail the whole sync; the rest read as 나머지 N개.
+    .slice(0, 50)
+    .map((c) => {
+      const text = (value: unknown, max: number) => {
+        const t = typeof value === 'string' ? value.trim().slice(0, max) : '';
+        return t && isSensitiveDataFree(t) ? t : null;
+      };
+      return { expiresAt: parseTime(c[keys.expiresAt]), title: text(c.title, 80), description: text(c.description, 160), type: c[keys.type] === keys.codex ? 'codex' : 'unknown' };
+    });
+}
+
+const soonest = (list: ResetCreditItem[] | undefined): number | null => {
+  const times = (list ?? []).map((c) => c.expiresAt).filter((t): t is number => t !== null);
+  return times.length > 0 ? Math.min(...times) : null;
+};
+
 /** `account/rateLimits/read`'s `rateLimitResetCredits` and `accountId` → numbers and the account's card key. */
 export function parseAppServerCredits(raw: unknown, userId?: unknown): CodexCredits | null {
   const r = raw as { accountId?: unknown; rateLimitResetCredits?: { availableCount?: unknown; credits?: unknown } | null } | null;
@@ -170,12 +201,9 @@ export function parseAppServerCredits(raw: unknown, userId?: unknown): CodexCred
   if (typeof r?.accountId !== 'string' || !r.accountId || !summary) return null;
   const count = Number(summary.availableCount);
   if (!Number.isFinite(count) || count < 0) return null;
-  const expiries = (Array.isArray(summary.credits) ? summary.credits : [])
-    .filter((c): c is { status?: unknown; expiresAt?: unknown } => typeof c === 'object' && c !== null)
-    .filter((c) => c.status === 'available' && typeof c.expiresAt === 'number' && c.expiresAt > 0)
-    .map((c) => Math.round((c.expiresAt as number) * 1000));
+  const list = listOf(summary.credits, { expiresAt: 'expiresAt', type: 'resetType', codex: 'codexRateLimits' });
   const userKey = userKeyOf(userId);
-  return { accountKey: accountKeyFor('chatgpt', r.accountId), ...(userKey ? { userKey } : {}), available: Math.floor(count), expiresAt: expiries.length > 0 ? Math.min(...expiries) : null };
+  return { accountKey: accountKeyFor('chatgpt', r.accountId), ...(userKey ? { userKey } : {}), available: Math.floor(count), expiresAt: soonest(list), ...(list ? { list } : {}) };
 }
 
 /** Who the app server is signed in as, in the session that will spend: its account and, from `account/read`, its person. */
@@ -232,19 +260,14 @@ const whamHeaders = (login: Login) => ({
   accept: 'application/json',
 });
 
-const parseTime = (value: unknown): number | null => {
-  const ms = typeof value === 'number' ? (value < 1e10 ? value * 1000 : value) : typeof value === 'string' ? Date.parse(value) : NaN;
-  return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : null;
-};
-
 /** `GET wham/rate-limit-reset-credits` → numbers; the account is the one the login's header names. */
 export function parseWhamCredits(raw: unknown, accountId: string): CodexCredits | null {
   const r = raw as { available_count?: unknown; credits?: unknown } | null;
   const credits = (Array.isArray(r?.credits) ? r.credits : []).filter((c): c is { status?: unknown; expires_at?: unknown } => typeof c === 'object' && c !== null);
   const available = typeof r?.available_count === 'number' ? r.available_count : credits.length > 0 || Array.isArray(r?.credits) ? credits.filter((c) => c.status === 'available').length : NaN;
   if (!Number.isFinite(available) || available < 0) return null;
-  const expiries = credits.filter((c) => c.status === 'available').map((c) => parseTime(c.expires_at)).filter((t): t is number => t !== null);
-  return { accountKey: accountKeyFor('chatgpt', accountId), available: Math.floor(available), expiresAt: expiries.length > 0 ? Math.min(...expiries) : null };
+  const list = listOf(r?.credits, { expiresAt: 'expires_at', type: 'reset_type', codex: 'codex_rate_limits' });
+  return { accountKey: accountKeyFor('chatgpt', accountId), available: Math.floor(available), expiresAt: soonest(list), ...(list ? { list } : {}) };
 }
 
 const WHAM_OUTCOMES: Record<string, ResetOutcome> = { reset: 'reset', nothing_to_reset: 'nothing_to_reset', no_credit: 'no_credit', already_redeemed: 'already_redeemed' };
@@ -290,7 +313,7 @@ async function read(deps: ResetCreditDeps): Promise<{ road: ResetRoad; credits: 
   if (own && (own.available === 0 || own.expiresAt !== null)) return { road, credits: own };
   if (!own) return { road: 'wham', credits: await readOn('wham', deps) };
   const other = await readOn('wham', deps).catch(() => null);
-  return { road, credits: other && sameWho(other, own) ? { ...own, expiresAt: other.expiresAt } : own };
+  return { road, credits: other && sameWho(other, own) ? { ...own, expiresAt: other.expiresAt, ...(other.list ? { list: other.list } : {}) } : own };
 }
 
 /**

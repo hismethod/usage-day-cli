@@ -19,4 +19,5 @@ export * from './limit-forecast.js';
 export * from './pc-link.js';
 export * from './reset-credit.js';
 export * from './dashboard.js';
+export * from './dashboard-view.js';
 export * from './model-names.js';
