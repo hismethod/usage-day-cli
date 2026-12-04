@@ -2,6 +2,7 @@ import path from 'node:path';
 import {
   CollectorResultSchema,
   aggregateHourlyTokenBuckets,
+  aggregateModelDays,
   aggregateTokenRecords,
   type CollectorResult,
   type TokenUsageRecord,
@@ -124,12 +125,13 @@ export async function collectAntigravityLocal(
         latestTimestampMs = timestampMs;
       }
 
-      const model =
-        typeof obj.model === 'string' && obj.model.length <= 64 ? obj.model : 'gemini-4';
+      const named = typeof obj.model === 'string' && obj.model.length <= 64;
 
       records.push({
         timestampMs,
-        model,
+        // A transcript without a model is priced as Gemini but counted per model as unknown (#252).
+        model: named ? (obj.model as string) : 'gemini-4',
+        ...(named ? {} : { modelGuessed: true }),
         inputTokens,
         outputTokens,
         cacheReadTokens,
@@ -164,6 +166,7 @@ export async function collectAntigravityLocal(
     nowMs,
     costBasis: 'api_equivalent',
   });
+  const modelDays = aggregateModelDays(records, { nowMs });
   const updatedAt =
     latestTimestampMs > 0 ? latestTimestampMs : Math.round(transcriptFiles[0]!.mtimeMs);
 
@@ -179,6 +182,7 @@ export async function collectAntigravityLocal(
       windows: [],
       tokens,
       ...(hourlyBuckets.length > 0 ? { hourlyBuckets } : {}),
+      ...(modelDays.length > 0 ? { modelDays } : {}),
       updatedAt,
     },
     diagnostics: {

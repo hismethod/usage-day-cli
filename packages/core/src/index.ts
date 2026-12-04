@@ -18,3 +18,4 @@ export * from './alert-rules.js';
 export * from './limit-forecast.js';
 export * from './pc-link.js';
 export * from './reset-credit.js';
+export * from './dashboard.js';

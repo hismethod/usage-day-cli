@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { scanForSensitiveData } from './privacy.js';
-import { KNOWN_PROVIDER_IDS, SOURCE_TYPES, COST_BASES, WINDOW_STATUSES, TOKEN_PERIODS } from './vocabulary.js';
+import { KNOWN_PROVIDER_IDS, SOURCE_TYPES, COST_BASES, WINDOW_STATUSES, TOKEN_PERIODS, MODEL_NAME, MAX_MODELS_PER_DAY } from './vocabulary.js';
 
 // The plain values the schemas are built from live without zod, so code that needs only them (the
 // web's public pages) does not carry the schemas.
@@ -75,6 +75,24 @@ export const HourlyTokenBucketSchema = z
 
 export type HourlyTokenBucket = z.infer<typeof HourlyTokenBucketSchema>;
 
+/**
+ * A model's tokens on one UTC day (#252), sent beside the hourly buckets once an hour. `unknown`: the
+ * log named no model; `other`: the models past the busiest few of a day, together.
+ */
+export const ModelDayTokensSchema = z
+  .object({
+    day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    model: z.string().regex(MODEL_NAME, 'model must be a plain model id'),
+    inputTokens: z.number().int().nonnegative(),
+    outputTokens: z.number().int().nonnegative(),
+    cacheTokens: z.number().int().nonnegative().optional(),
+    totalTokens: z.number().int().nonnegative(),
+    estimatedCostUsd: z.number().nonnegative().nullable(),
+  })
+  .strict();
+
+export type ModelDayTokens = z.infer<typeof ModelDayTokensSchema>;
+
 export const PeriodCostBreakdownSchema = z
   .object({
     period: TokenUsagePeriodSchema,
@@ -137,6 +155,11 @@ export const ProviderSnapshotSchema = z
     windows: z.array(UsageWindowSchema).max(20),
     tokens: z.array(TokenUsageSummarySchema).max(3).optional(),
     hourlyBuckets: z.array(HourlyTokenBucketSchema).max(768).optional(),
+    /**
+     * At most MAX_MODELS_PER_DAY models a UTC day (core aggregateModelDays): its 31 days touch 32 UTC
+     * dates, 33 with a minute of clock ahead past midnight. A collector that sent more would fail.
+     */
+    modelDays: z.array(ModelDayTokensSchema).max(33 * MAX_MODELS_PER_DAY).optional(),
     balance: BalanceInfoSchema.optional(),
     updatedAt: z.number().int().positive(),
   })
@@ -166,6 +189,12 @@ export const ProviderSnapshotSchema = z
         }
         seenHours.add(bucket.hourStartMs);
       }
+    }
+    const seenModelDays = new Set<string>();
+    for (const row of val.modelDays ?? []) {
+      const id = `${row.day} ${row.model}`;
+      if (seenModelDays.has(id)) ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Duplicate model day: ${id}` });
+      seenModelDays.add(id);
     }
   });
 

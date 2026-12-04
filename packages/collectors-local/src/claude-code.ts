@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   CollectorResultSchema,
   aggregateHourlyTokenBuckets,
+  aggregateModelDays,
   aggregateTokenRecords,
   type CollectorResult,
   type TimezoneOptions,
@@ -203,6 +204,7 @@ export async function collectClaudeCodeLocal(
         })
       : undefined;
   const hourlyBuckets = records.length > 0 ? aggregateHourlyTokenBuckets(records, tokenOptions) : [];
+  const modelDays = aggregateModelDays(records, { nowMs });
   const updatedAt = Math.max(logs.latestTimestampMs, login.limits?.fetchedAt ?? 0) || Math.round(nowMs);
 
   return CollectorResultSchema.parse({
@@ -220,6 +222,7 @@ export async function collectClaudeCodeLocal(
       windows,
       ...(tokens ? { tokens } : {}),
       ...(hourlyBuckets.length > 0 ? { hourlyBuckets } : {}),
+      ...(modelDays.length > 0 ? { modelDays } : {}),
       updatedAt,
     },
     diagnostics: {

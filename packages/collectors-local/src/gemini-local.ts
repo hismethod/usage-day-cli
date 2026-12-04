@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   CollectorResultSchema,
   aggregateHourlyTokenBuckets,
+  aggregateModelDays,
   aggregateTokenRecords,
   type CollectorResult,
   type TokenUsageRecord,
@@ -155,6 +156,7 @@ export async function collectGeminiLocal(options: LocalCollectorOptions): Promis
     nowMs,
     costBasis: 'api_equivalent',
   });
+  const modelDays = aggregateModelDays(records, { nowMs });
   const updatedAt = latestTimestampMs > 0 ? latestTimestampMs : Math.round(chatFiles[0]!.mtimeMs);
 
   return CollectorResultSchema.parse({
@@ -169,6 +171,7 @@ export async function collectGeminiLocal(options: LocalCollectorOptions): Promis
       windows: [],
       tokens,
       ...(hourlyBuckets.length > 0 ? { hourlyBuckets } : {}),
+      ...(modelDays.length > 0 ? { modelDays } : {}),
       updatedAt,
     },
     diagnostics: {

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ALL_ACCOUNTS_KEY, resetMark, type HourlyTokenBucket, type IngestPayload } from '@ai-usage-widget/core';
+import { ALL_ACCOUNTS_KEY, resetMark, type HourlyTokenBucket, type IngestPayload, type ModelDayTokens } from '@ai-usage-widget/core';
 
 /**
  * What this PC last got the server to store, so a 5-minute sync sends only the hours that changed.
@@ -25,6 +25,10 @@ export interface SyncState {
   /** `limitsSignature` of the last accepted push, and when it went. */
   limits?: string;
   pushedAt?: number;
+  /** Per stream: `day model` -> fingerprint of the model day the server accepted (#252). */
+  models?: Record<string, Record<string, string>>;
+  /** When model days last went. */
+  modelsAt?: number;
 }
 
 /** A full send at least this often, in case the server lost rows (restore, account re-added). */
@@ -36,9 +40,15 @@ export const FULL_RESYNC_MS = 24 * 3600_000;
  */
 export const ALIVE_EVERY_MS = 15 * 60_000;
 
+/**
+ * Each model's day totals go at most this often, the changed ones only (#252): the dashboard reads
+ * days, and an hour keeps the rows written per person small.
+ */
+export const MODEL_DAYS_EVERY_MS = 3600_000;
+
 /** What a push shows besides its hours, without reading times and with reset times as the screens tell them apart. */
 export function limitsSignature(payload: IngestPayload): string {
-  const shown = payload.snapshots.map(({ updatedAt: _at, hourlyBuckets: _hours, ...s }) => ({
+  const shown = payload.snapshots.map(({ updatedAt: _at, hourlyBuckets: _hours, modelDays: _models, ...s }) => ({
     ...s,
     windows: s.windows.map((w) => ({ ...w, resetsAt: resetMark(w) })),
   }));
@@ -84,6 +94,9 @@ function fingerprint(b: HourlyTokenBucket): string {
   return [b.inputTokens, b.outputTokens, b.cacheTokens ?? 0, b.totalTokens, b.estimatedCostUsd ?? '', b.costBasis].join('|');
 }
 
+const modelDayId = (m: ModelDayTokens) => `${m.day} ${m.model}`;
+const modelFingerprint = (m: ModelDayTokens) => [m.inputTokens, m.outputTokens, m.cacheTokens ?? 0, m.totalTokens, m.estimatedCostUsd ?? ''].join('|');
+
 type Snapshot = IngestPayload['snapshots'][number];
 const tokenStream = (s: Snapshot) => [s.providerId, s.sourceType, s.providerGroup ?? ''].join('|');
 const carriesTokens = (s: Snapshot) => Boolean(s.tokens?.length || s.hourlyBuckets?.length);
@@ -110,17 +123,18 @@ export function keepTokenKeys(
     const key = remembered[tokenStream(s)];
     if (key === undefined || (orca === 'answered' && key !== ALL_ACCOUNTS_KEY)) return [s];
     if (!carriesTokens(s) || key === (s.accountKey ?? '')) return [s];
-    const { tokens, hourlyBuckets, accountKey: _key, accountLabel: _label, planLabel: _plan, balance: _balance, ...common } = s;
+    const { tokens, hourlyBuckets, modelDays, accountKey: _key, accountLabel: _label, planLabel: _plan, balance: _balance, ...common } = s;
     const tokensOnly: Snapshot = {
       ...common,
       windows: [],
       ...(tokens ? { tokens } : {}),
       ...(hourlyBuckets ? { hourlyBuckets } : {}),
+      ...(modelDays ? { modelDays } : {}),
       ...(key ? { accountKey: key } : {}),
       ...(key === ALL_ACCOUNTS_KEY ? { accountLabel: 'All accounts' } : {}),
     };
     if (s.windows.length === 0 && !s.balance) return [tokensOnly];
-    const { tokens: _t, hourlyBuckets: _h, ...limitsOnly } = s;
+    const { tokens: _t, hourlyBuckets: _h, modelDays: _m, ...limitsOnly } = s;
     return [tokensOnly, limitsOnly];
   });
   if (orca === 'down') return { payload: { ...payload, snapshots }, tokenKeys: remembered };
@@ -137,6 +151,8 @@ export interface PushPlan {
   /** Hourly buckets in the planned payload, out of `totalBuckets` collected. */
   bucketsSent: number;
   totalBuckets: number;
+  /** Model days are in it (all, or the changed ones): a push between MODEL_DAYS_EVERY_MS leaves them out. */
+  models: boolean;
 }
 
 /** The payload to push now: everything, or only the hours that changed since the last accepted push. */
@@ -148,18 +164,24 @@ export function planPush(
   const totalBuckets = payload.snapshots.reduce((n, s) => n + (s.hourlyBuckets?.length ?? 0), 0);
   const full =
     Boolean(opts.forceFull) || !state || state.target !== opts.target || opts.nowMs - state.lastFullAt >= FULL_RESYNC_MS;
-  if (full) return { payload, full, bucketsSent: totalBuckets, totalBuckets };
+  if (full) return { payload, full, bucketsSent: totalBuckets, totalBuckets, models: true };
 
+  const models = opts.nowMs - (state.modelsAt ?? 0) >= MODEL_DAYS_EVERY_MS;
   let bucketsSent = 0;
   const snapshots = payload.snapshots.map((snapshot) => {
-    if (!snapshot.hourlyBuckets) return snapshot;
+    const { hourlyBuckets, modelDays, ...rest } = snapshot;
     const sent = state.sent[streamKey(payload.deviceId, snapshot)] ?? {};
-    const changed = snapshot.hourlyBuckets.filter((b) => sent[String(b.hourStartMs)] !== fingerprint(b));
+    const changed = (hourlyBuckets ?? []).filter((b) => sent[String(b.hourStartMs)] !== fingerprint(b));
     bucketsSent += changed.length;
-    const { hourlyBuckets: _all, ...rest } = snapshot;
-    return changed.length > 0 ? { ...rest, hourlyBuckets: changed } : rest;
+    const sentModels = state.models?.[streamKey(payload.deviceId, snapshot)] ?? {};
+    const changedModels = models ? (modelDays ?? []).filter((m) => sentModels[modelDayId(m)] !== modelFingerprint(m)) : [];
+    return {
+      ...rest,
+      ...(changed.length > 0 ? { hourlyBuckets: changed } : {}),
+      ...(changedModels.length > 0 ? { modelDays: changedModels } : {}),
+    };
   });
-  return { payload: { ...payload, snapshots }, full, bucketsSent, totalBuckets };
+  return { payload: { ...payload, snapshots }, full, bucketsSent, totalBuckets, models };
 }
 
 /**
@@ -169,7 +191,7 @@ export function planPush(
 export function recordPush(
   state: SyncState | null,
   collected: IngestPayload,
-  opts: { target: string; nowMs: number; full: boolean; tokenKeys?: Record<string, string> },
+  opts: { target: string; nowMs: number; full: boolean; tokenKeys?: Record<string, string>; models?: boolean },
 ): SyncState {
   const sameTarget = state?.target === opts.target;
   const sent: SyncState['sent'] = sameTarget && !opts.full ? { ...state!.sent } : {};
@@ -179,6 +201,13 @@ export function recordPush(
       snapshot.hourlyBuckets.map((b) => [String(b.hourStartMs), fingerprint(b)]),
     );
   }
+  // Model days the push left out (not yet due) are not the server's yet: their marks stay as they were.
+  const modelsSent = opts.full || opts.models;
+  const models: Record<string, Record<string, string>> = sameTarget && !opts.full ? { ...state!.models } : {};
+  for (const snapshot of modelsSent ? collected.snapshots : []) {
+    if (!snapshot.modelDays) continue;
+    models[streamKey(collected.deviceId, snapshot)] = Object.fromEntries(snapshot.modelDays.map((m) => [modelDayId(m), modelFingerprint(m)]));
+  }
   return {
     version: 1,
     target: opts.target,
@@ -186,6 +215,8 @@ export function recordPush(
     sent,
     limits: limitsSignature(collected),
     pushedAt: opts.nowMs,
+    models,
+    ...(modelsSent ? { modelsAt: opts.nowMs } : state?.modelsAt !== undefined ? { modelsAt: state.modelsAt } : {}),
     ...((opts.tokenKeys ?? state?.tokenKeys) ? { tokenKeys: opts.tokenKeys ?? state?.tokenKeys } : {}),
   };
 }

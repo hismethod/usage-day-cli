@@ -2,6 +2,7 @@ import path from 'node:path';
 import {
   CollectorResultSchema,
   aggregateHourlyTokenBuckets,
+  aggregateModelDays,
   aggregateTokenRecords,
   type BalanceInfo,
   type CollectorResult,
@@ -143,6 +144,7 @@ export async function collectCodexLocal(options: LocalCollectorOptions): Promise
       windows: live.windows,
       ...(fromLogs?.tokens ? { tokens: fromLogs.tokens } : {}),
       ...(fromLogs?.hourlyBuckets ? { hourlyBuckets: fromLogs.hourlyBuckets } : {}),
+      ...(fromLogs?.modelDays ? { modelDays: fromLogs.modelDays } : {}),
       ...((live.balance ?? fromLogs?.balance) ? { balance: live.balance ?? fromLogs?.balance } : {}),
       updatedAt: Math.max(fromLogs?.updatedAt ?? 0, live.fetchedAt),
     },
@@ -361,6 +363,7 @@ async function collectCodexLogs(options: LocalCollectorOptions, nowMs: number): 
     nowMs,
     costBasis: 'api_equivalent',
   });
+  const modelDays = aggregateModelDays(allTokenRecords, { nowMs });
   const updatedAt = latestActivityTs > 0 ? latestActivityTs : Math.round(files[0]!.mtimeMs);
 
   const metricsAvailable: string[] = [];
@@ -395,6 +398,7 @@ async function collectCodexLogs(options: LocalCollectorOptions, nowMs: number): 
       windows: latestWindows,
       tokens,
       ...(hourlyBuckets.length > 0 ? { hourlyBuckets } : {}),
+      ...(modelDays.length > 0 ? { modelDays } : {}),
       ...(latestBalance ? { balance: latestBalance } : {}),
       updatedAt,
     },

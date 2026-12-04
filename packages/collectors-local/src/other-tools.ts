@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   CollectorResultSchema,
   aggregateHourlyTokenBuckets,
+  aggregateModelDays,
   aggregateTokenRecords,
   type CollectorResult,
   type TokenUsageRecord,
@@ -59,6 +60,7 @@ function groupedResults(
   return [...byGroup].map(([group, items]) => {
     const tokenRecords = items.map(({ group: _group, ...record }) => record);
     const hourlyBuckets = aggregateHourlyTokenBuckets(tokenRecords, { nowMs, costBasis: 'api_equivalent' });
+    const modelDays = aggregateModelDays(tokenRecords, { nowMs });
     return CollectorResultSchema.parse({
       providerId: `${tool.id}_${group}`,
       sourceType: 'cli',
@@ -77,6 +79,7 @@ function groupedResults(
           todayStartMs: options.todayStartMs,
         }),
         ...(hourlyBuckets.length > 0 ? { hourlyBuckets } : {}),
+        ...(modelDays.length > 0 ? { modelDays } : {}),
         updatedAt: Math.max(...tokenRecords.map((r) => r.timestampMs)),
       },
       diagnostics: {

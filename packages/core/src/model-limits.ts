@@ -15,7 +15,7 @@ export const MAX_MODEL_LIMITS = 12;
 /** Letters, digits and `._+()-` only: an email (`@`), a URL (`/`, `:`) or markup cannot pass. */
 const SAFE_NAME = /^[A-Za-z0-9 ._+()-]{1,32}$/;
 /** A UUID fragment or a long hex run is an id, not a model name. */
-const ID_LIKE = /[0-9a-f]{8}-[0-9a-f]{4}|[0-9a-f]{16,}/i;
+export const ID_LIKE = /[0-9a-f]{8}-[0-9a-f]{4}|[0-9a-f]{16,}/i;
 
 /** A window length in seconds as a period word; anything else gets none. */
 export function limitPeriod(seconds: unknown): LimitPeriod | undefined {

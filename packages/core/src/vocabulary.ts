@@ -98,3 +98,11 @@ export function deriveAccountKey(accountLabel: string): string {
   }
   return `acct-${hash.toString(16).padStart(8, '0')}`;
 }
+
+/** A model id as the logs give it (`claude-opus-4-5`, `gpt-5.1-codex`, `openai/gpt-4o`, `llama3:8b`). */
+export const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,63}$/;
+/** The model of a record whose log named none (#252; Antigravity used to stand `gemini-4` in for it). */
+export const UNKNOWN_MODEL = 'unknown';
+/** The models past a day's busiest MAX_MODELS_PER_DAY - 1, as one. */
+export const OTHER_MODELS = 'other';
+export const MAX_MODELS_PER_DAY = 12;

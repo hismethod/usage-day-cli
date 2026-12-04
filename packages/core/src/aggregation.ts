@@ -9,6 +9,7 @@ import {
   type DailyHistoryPoint,
   type EvaluatedUsageWindow,
   type HourlyTokenBucket,
+  type ModelDayTokens,
   type PeriodCostBreakdown,
   type PrimaryWindowView,
   type ProviderSnapshot,
@@ -21,7 +22,9 @@ import {
   type WidgetSummaryResponse,
   type WindowStatus,
 } from './schemas.js';
-import { modelLimitName, ownModelRank } from './model-limits.js';
+import { ID_LIKE, modelLimitName, ownModelRank } from './model-limits.js';
+import { isSensitiveDataFree } from './privacy.js';
+import { MAX_MODELS_PER_DAY, MODEL_NAME, OTHER_MODELS, UNKNOWN_MODEL } from './vocabulary.js';
 
 export const DEFAULT_STALE_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour per MVP spec
 
@@ -31,6 +34,8 @@ const DAY_MS = 24 * HOUR_MS;
 export interface TokenUsageRecord {
   timestampMs: number;
   model?: string;
+  /** `model` is a stand-in for pricing only (the log named none): counted as UNKNOWN_MODEL per model. */
+  modelGuessed?: boolean;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;
@@ -471,6 +476,74 @@ export function aggregateHourlyTokenBuckets(
         bucket.cacheTokens = acc.cacheTokens;
       }
       return bucket;
+    });
+}
+
+/**
+ * The name a record's tokens count under per model: the log's id without its release date
+ * (`claude-sonnet-4-5-20250929` and `claude-sonnet-4-5` are one line), UNKNOWN_MODEL when the log
+ * named none or something that is not a model id.
+ */
+export function modelDayName(record: Pick<TokenUsageRecord, 'model' | 'modelGuessed'>): string {
+  const name = record.modelGuessed ? '' : (record.model ?? '').trim().replace(/(?:[-@]20\d{6}|-20\d\d-\d\d-\d\d)$/, '');
+  // Log text going out: anything the zero-credential scan would stop counts as unknown, never fails the collector.
+  return MODEL_NAME.test(name) && !ID_LIKE.test(name) && isSensitiveDataFree(name) ? name : UNKNOWN_MODEL;
+}
+
+/**
+ * Each model's tokens per UTC day over the last `maxDays` (#252): the same records as the hourly
+ * buckets, so a day's models add up to that day's hours. A day keeps its MAX_MODELS_PER_DAY - 1
+ * busiest models and puts the rest together as OTHER_MODELS.
+ */
+export function aggregateModelDays(records: TokenUsageRecord[], options: { nowMs?: number; maxDays?: number } = {}): ModelDayTokens[] {
+  const nowMs = options.nowMs ?? Date.now();
+  const minCutoff = Math.floor((nowMs - (options.maxDays ?? 31) * DAY_MS) / HOUR_MS) * HOUR_MS;
+  type Acc = { inputTokens: number; outputTokens: number; cacheTokens: number; costSum: number; hasKnownCost: boolean };
+  const byDay = new Map<string, Map<string, Acc>>();
+  const add = (models: Map<string, Acc>, model: string, a: Acc) => {
+    const acc = models.get(model) ?? { inputTokens: 0, outputTokens: 0, cacheTokens: 0, costSum: 0, hasKnownCost: false };
+    acc.inputTokens += a.inputTokens;
+    acc.outputTokens += a.outputTokens;
+    acc.cacheTokens += a.cacheTokens;
+    acc.costSum += a.costSum;
+    acc.hasKnownCost ||= a.hasKnownCost;
+    models.set(model, acc);
+  };
+  for (const record of records) {
+    // The same records the hourly buckets take, so the two always add up alike.
+    if (!Number.isFinite(record.timestampMs) || record.timestampMs > nowMs + 60_000) continue;
+    const hourStartMs = Math.floor(record.timestampMs / HOUR_MS) * HOUR_MS;
+    if (hourStartMs < minCutoff || hourStartMs < 0) continue;
+    const input = Math.max(0, Math.round(record.inputTokens));
+    const output = Math.max(0, Math.round(record.outputTokens));
+    const cache = Math.max(0, Math.round((record.cacheReadTokens ?? 0) + (record.cacheCreationTokens ?? 0)));
+    const cost = estimateRecordCostUsd(record);
+    if (input + output + cache === 0 && (cost === null || cost === 0)) continue;
+    const day = new Date(hourStartMs).toISOString().slice(0, 10);
+    const models = byDay.get(day) ?? new Map<string, Acc>();
+    byDay.set(day, models);
+    add(models, modelDayName(record), { inputTokens: input, outputTokens: output, cacheTokens: cache, costSum: cost ?? 0, hasKnownCost: cost !== null });
+  }
+  const total = (a: Acc) => a.inputTokens + a.outputTokens + a.cacheTokens;
+  return [...byDay.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .flatMap(([day, models]) => {
+      let ranked = [...models.entries()].sort(([an, a], [bn, b]) => total(b) - total(a) || an.localeCompare(bn));
+      if (ranked.length > MAX_MODELS_PER_DAY) {
+        const kept = ranked.slice(0, MAX_MODELS_PER_DAY - 1).filter(([name]) => name !== OTHER_MODELS);
+        const rest = new Map<string, Acc>();
+        for (const [name, acc] of ranked) if (!kept.some(([k]) => k === name)) add(rest, OTHER_MODELS, acc);
+        ranked = [...kept, ...rest];
+      }
+      return ranked.map(([model, acc]): ModelDayTokens => ({
+        day,
+        model,
+        inputTokens: acc.inputTokens,
+        outputTokens: acc.outputTokens,
+        ...(acc.cacheTokens > 0 ? { cacheTokens: acc.cacheTokens } : {}),
+        totalTokens: total(acc),
+        estimatedCostUsd: acc.hasKnownCost ? Number(acc.costSum.toFixed(4)) : null,
+      }));
     });
 }
 
@@ -944,6 +1017,25 @@ export interface BuildMergedSummaryOptions extends TimezoneOptions {
   costByGroup?: boolean;
 }
 
+/** Every stored hour counted once: a PC's own logs add up across devices; an account-wide source (an API key) counts its biggest reading per hour. */
+export function countedOnce(hourlyBuckets: StoredHourlyBucketRecord[]): StoredHourlyBucketRecord[] {
+  const effectiveBuckets: StoredHourlyBucketRecord[] = [];
+  const nonAdditiveLatest = new Map<string, StoredHourlyBucketRecord>();
+  for (const rec of hourlyBuckets) {
+    if (isAdditiveAcrossDevices(rec.sourceType)) {
+      effectiveBuckets.push(rec);
+    } else {
+      const key = `${rec.providerId}::${rec.sourceType}::${rec.accountKey ?? ''}::${rec.bucket.hourStartMs}`;
+      const prev = nonAdditiveLatest.get(key);
+      if (!prev || rec.bucket.totalTokens >= prev.bucket.totalTokens) {
+        nonAdditiveLatest.set(key, rec);
+      }
+    }
+  }
+  effectiveBuckets.push(...nonAdditiveLatest.values());
+  return effectiveBuckets;
+}
+
 export function buildDailyHistory(
   hourlyBuckets: StoredHourlyBucketRecord[],
   options: {
@@ -961,22 +1053,7 @@ export function buildDailyHistory(
     tzOffsetMinutes: options.tzOffsetMinutes,
   };
 
-  // Deduplicate non-additive sources (e.g. api_key) across devices per (providerId, sourceType, hourStartMs)
-  const effectiveBuckets: StoredHourlyBucketRecord[] = [];
-  const nonAdditiveLatest = new Map<string, StoredHourlyBucketRecord>();
-
-  for (const rec of hourlyBuckets) {
-    if (isAdditiveAcrossDevices(rec.sourceType)) {
-      effectiveBuckets.push(rec);
-    } else {
-      const key = `${rec.providerId}::${rec.sourceType}::${rec.accountKey ?? ''}::${rec.bucket.hourStartMs}`;
-      const prev = nonAdditiveLatest.get(key);
-      if (!prev || rec.bucket.totalTokens >= prev.bucket.totalTokens) {
-        nonAdditiveLatest.set(key, rec);
-      }
-    }
-  }
-  effectiveBuckets.push(...nonAdditiveLatest.values());
+  const effectiveBuckets = countedOnce(hourlyBuckets);
 
   // Build ordered date keys for the last `days` calendar days ending at local today
   const todayStart = getLocalDayStartMs(options.nowMs, tzOpts);

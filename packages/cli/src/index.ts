@@ -516,7 +516,7 @@ async function collectAndPush(
     pushedThisRun = true;
     writeSyncState(
       stateFile,
-      recordPush(state, bundle.payload, { target, nowMs: bundle.collectedAt, full: plan.full, tokenKeys: kept.tokenKeys }),
+      recordPush(state, bundle.payload, { target, nowMs: bundle.collectedAt, full: plan.full, tokenKeys: kept.tokenKeys, models: plan.models }),
     );
     pushResult = {
       status: response.status,
@@ -766,4 +766,4 @@ export async function runCli(
 
 export { forgetThisComputer } from './connect.js';
 export { noteResetSwitch, serveResetRequests, RESET_REQUESTS_EVERY_MS } from './reset-requests.js';
-export { ALIVE_EVERY_MS, FULL_RESYNC_MS, keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, type PushPlan, type SyncState } from './sync-state.js';
+export { ALIVE_EVERY_MS, FULL_RESYNC_MS, MODEL_DAYS_EVERY_MS, keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, type PushPlan, type SyncState } from './sync-state.js';
