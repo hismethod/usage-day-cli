@@ -30,6 +30,8 @@ export const DEFAULT_STALE_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour per MVP spec
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+/** How long a source's `Team Standard`/`Team Premium` outweighs a newer bare `Team` on the card (#258). */
+const TEAM_KIND_FRESH_MS = 7 * DAY_MS;
 
 export interface TokenUsageRecord {
   timestampMs: number;
@@ -1330,7 +1332,14 @@ export function buildMergedWidgetSummary(
       (s) => s.planLabel && s.sourceType !== 'api_key',
     );
     const anyPlanSource = sourceDetails.find((s) => s.planLabel);
-    const planLabel = subscriptionPlanSource?.planLabel ?? anyPlanSource?.planLabel;
+    const newestPlan = subscriptionPlanSource?.planLabel ?? anyPlanSource?.planLabel;
+    // A bare `Team` (the phone and Orca cannot tell standard from premium) keeps the kind another
+    // source of this account read in the last week (#258); an older reading may predate a change.
+    const teamKind =
+      newestPlan && /^team$/i.test(newestPlan)
+        ? sourceDetails.find((s) => /^team (standard|premium)$/i.test(s.planLabel ?? '') && nowMs - s.updatedAt < TEAM_KIND_FRESH_MS)?.planLabel
+        : undefined;
+    const planLabel = teamKind ?? newestPlan;
 
     const balanceSource = sourceDetails.find((s) => s.balance !== undefined);
     const balance: BalanceInfo | undefined = balanceSource?.balance;

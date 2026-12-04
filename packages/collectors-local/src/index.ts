@@ -19,7 +19,14 @@ import { collectCodexLocal } from './codex.js';
 import { collectGeminiLocal } from './gemini-local.js';
 import { collectOrcaAccounts } from './orca-accounts.js';
 import { clineTaskDirs, collectClineLocal, collectOpenCodeLocal } from './other-tools.js';
-import { claudeConfigs, codexHome, readClaudeCodeLogin, readCodexLogin } from './native-limits.js';
+import {
+  claudeConfigs,
+  codexHome,
+  readClaudeCodeLogin,
+  readClaudeTeamPlans,
+  readCodexLogin,
+  withClaudeTeamPlans,
+} from './native-limits.js';
 import { readCodexResetCredits } from './codex-reset-credits.js';
 
 /** How often the live sync reads Codex reset credits (it starts Codex's app server): its idle limits pace. */
@@ -67,6 +74,8 @@ export interface CollectAllLocalOptions extends TimezoneOptions {
 export interface LimitsMemo {
   logins?: LocalCollectorOptions['logins'];
   orca?: CollectorResult[];
+  /** Claude Code's Team plan kinds (readClaudeTeamPlans), read again with the limits. */
+  claudeTeamPlans?: Map<string, string>;
   /**
    * Codex reset credits (#246): read only once the server said its owner has them on (`on`), every
    * RESET_CREDIT_READ_MS or at once when `due`. A failed read keeps the last count with its old time,
@@ -87,6 +96,15 @@ export function createAnonymousDeviceId(
 ): string {
   const digest = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 12);
   return `dev-${digest}`;
+}
+
+/** Claude Code's Team plan kinds, read with each limit refresh and kept for the rounds between. */
+function teamPlans(options: CollectAllLocalOptions, homeDir: string, env: Record<string, string | undefined>): Map<string, string> {
+  const memo = options.limits?.memo;
+  if (memo?.claudeTeamPlans && !options.limits!.refresh) return memo.claudeTeamPlans;
+  const plans = readClaudeTeamPlans(homeDir, env);
+  if (memo) memo.claudeTeamPlans = plans;
+  return plans;
 }
 
 export async function collectAllLocal(
@@ -150,10 +168,12 @@ export async function collectAllLocal(
     ...(options.accountKey ? { accountKey: options.accountKey } : {}),
     ...(options.accountLabel ? { accountLabel: options.accountLabel } : {}),
   };
+  const plans = teamPlans(options, homeDir, collectorOptions.env ?? {});
   const results = collected.map((r) => {
     if (!r.snapshot) return r;
     const key = groupKey.get(r.snapshot.providerGroup ?? r.snapshot.providerId);
-    return { ...r, snapshot: { ...r.snapshot, ...(key ? { accountKey: key } : {}), ...account } };
+    const [snapshot] = withClaudeTeamPlans([{ ...r.snapshot, ...(key ? { accountKey: key } : {}), ...account }], plans);
+    return { ...r, snapshot: snapshot! };
   });
   const snapshots: ProviderSnapshot[] = results.flatMap((r) => (r.snapshot ? [r.snapshot] : []));
 
@@ -216,7 +236,9 @@ export {
   LIVE_LIMITS_MAX_BACKOFF_MS,
   claudeConfigs,
   claudePlanLabel,
+  claudeTeamPlan,
   parseClaudeOauthUsage,
+  readClaudeTeamPlans,
   parseCodexWhamUsage,
   readClaudeCodeLogin,
   readCodexLogin,
@@ -275,10 +297,15 @@ export async function collectMachine(options: CollectMachineOptions = {}): Promi
   if (options.includeOrca === false) return collectAllLocal(options);
 
   const memo = options.limits?.memo;
-  const orcaResults =
+  const orcaRead =
     (!options.limits?.refresh && memo?.orca) ||
     (await collectOrcaAccounts({ nowMs: options.nowMs, runOrcaAccountList: options.runOrcaAccountList }));
-  if (memo) memo.orca = orcaResults;
+  if (memo) memo.orca = orcaRead;
+  // Orca says only `Team`: Claude Code's own state file says which Team plan (#258).
+  const homeDir = options.homeDir ?? os.homedir();
+  const env = options.env ?? (path.resolve(homeDir) === path.resolve(os.homedir()) ? process.env : {});
+  const plans = teamPlans(options, homeDir, env);
+  const orcaResults = orcaRead.map((r) => (r.snapshot ? { ...r, snapshot: withClaudeTeamPlans([r.snapshot], plans)[0]! } : r));
   const orcaSnapshots = orcaResults.flatMap((r) => (r.snapshot ? [r.snapshot] : []));
   const bundle = await collectAllLocal({
     ...options,

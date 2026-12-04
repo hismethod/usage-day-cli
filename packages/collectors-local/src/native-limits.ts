@@ -162,11 +162,24 @@ export function parseClaudeOauthUsage(raw: unknown): UsageWindow[] {
   return windows;
 }
 
+/**
+ * Claude Team's two plans for a member, from the member's own rate limit tier (#258). The one
+ * premium member seen (the admin's, 2026-12-04) has `default_claude_max_5x`, in the Keychain login's
+ * `rateLimitTier` and as `userRateLimitTier` in ~/.claude.json: Premium is 6.25x Pro per session and
+ * a Max-class tier fits it, Standard's 1.25x does not. `seatTier` (`team_tier_1` on that same member)
+ * is an ordinal no page explains, so it is not used. No standard member's values have been seen:
+ * anything else stays a bare `Team`, never a guessed `Team Standard`.
+ */
+export function claudeTeamPlan(rateLimitTier: unknown): 'Team Premium' | 'Team' {
+  return typeof rateLimitTier === 'string' && /max_5x/i.test(rateLimitTier) ? 'Team Premium' : 'Team';
+}
+
 /** Claude Code's `subscriptionType` / `rateLimitTier` → a plan name. */
 export function claudePlanLabel(subscriptionType: unknown, rateLimitTier: unknown): string | undefined {
   const sub = typeof subscriptionType === 'string' ? subscriptionType.toLowerCase() : '';
   const tier = typeof rateLimitTier === 'string' ? rateLimitTier.toLowerCase() : '';
-  if (sub === 'team' || sub === 'enterprise') return sub === 'team' ? 'Team' : 'Enterprise';
+  if (sub === 'team') return claudeTeamPlan(rateLimitTier);
+  if (sub === 'enterprise') return 'Enterprise';
   if (sub === 'ultra') return 'Ultra';
   if (tier.includes('max_20x')) return 'Max 20x';
   if (sub === 'max' || tier.includes('max')) return 'Max';
@@ -247,6 +260,32 @@ export async function readClaudeCodeLogin(opts: LiveLimitOptions): Promise<Nativ
     }
   }
   return { reason, ...(accountKey ? { accountKey } : {}) };
+}
+
+/**
+ * The Team plan's kind of each of Claude Code's logins, by card key, from its state file
+ * (`oauthAccount`, no secret) (#258). A file read only, no Keychain and no request, so it also runs
+ * where Orca reads the limits. Only Claude Code's own logins (CLAUDE_CONFIG_DIR, ~/.claude), not the
+ * folders of Orca's other accounts.
+ */
+export function readClaudeTeamPlans(homeDir: string, env: LiveLimitOptions['env']): Map<string, string> {
+  const plans = new Map<string, string>();
+  for (const config of claudeConfigs(homeDir, env)) {
+    const account = readJson(config.state)?.oauthAccount as Record<string, unknown> | undefined;
+    const org = account?.organizationUuid;
+    if (typeof org !== 'string' || org.length === 0 || account!.organizationType !== 'claude_team') continue;
+    const key = accountKeyFor('claude', org);
+    if (!plans.has(key)) plans.set(key, claudeTeamPlan(account!.userRateLimitTier));
+  }
+  return plans;
+}
+
+/** A bare `Team` card (Orca's, or an expired login's) gets the kind its login's state file says. */
+export function withClaudeTeamPlans<T extends { providerGroup?: string; accountKey?: string; planLabel?: string }>(snapshots: T[], plans: Map<string, string>): T[] {
+  return snapshots.map((s) => {
+    const plan = s.providerGroup === 'claude' && s.accountKey && /^team$/i.test(s.planLabel ?? '') ? plans.get(s.accountKey) : undefined;
+    return plan ? { ...s, planLabel: plan } : s;
+  });
 }
 
 // ---------------------------------------------------------------- Codex
