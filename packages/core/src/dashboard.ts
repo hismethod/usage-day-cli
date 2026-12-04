@@ -64,6 +64,11 @@ export interface DashboardPeriod {
   to: string;
   points: DashboardPoint[];
   totalTokens: number;
+  /** What the period's tokens would cost at API prices (`~$1,791`), and what API keys were billed. */
+  apiEquivalentCostUsd: number;
+  billedCostUsd: number;
+  /** PCs that sent tokens in the period and never any model days: their collector predates #252. */
+  devicesWithoutModels: number;
   /** The same length just before (the month before, for lastMonth); null when recording began after it started. */
   previousTotalTokens: number | null;
   accounts: DashboardAccount[];
@@ -77,6 +82,8 @@ export interface DashboardResponse {
   today: string;
   /** The first local date anything was recorded, null before the first reading. */
   since: string | null;
+  /** The first local date with tokens by model (#252), null before any. */
+  modelsSince: string | null;
   /** PCs that sent tokens in the last 35 days; `models`: its collector sends model days. */
   devices: Array<{ deviceId: string; deviceName?: string; models: boolean }>;
   periods: Record<DashboardPeriodName, DashboardPeriod>;
@@ -155,20 +162,32 @@ export function buildDashboard(
   const once = oneKeyPerLocalLog(records, buckets);
   const keyed = poolUnattributedLogs(once.records, once.buckets);
   const accountOf = (group: string, key?: string) => `${group}\n${key ?? ''}`;
-  type Day = { total: number; accounts: Map<string, number>; models: Map<string | null, Map<string, number>> };
+  type Day = {
+    total: number;
+    api: number;
+    billed: number;
+    devices: Set<string>;
+    accounts: Map<string, number>;
+    models: Map<string | null, Map<string, number>>;
+  };
   const days = new Map<string, Day>();
   const since = new Map<string, string>();
+  let modelsSince: string | null = null;
   for (const b of countedOnce(keyed.buckets)) {
     const date = formatLocalDateKey(b.bucket.hourStartMs, tz);
-    const day = days.get(date) ?? { total: 0, accounts: new Map(), models: new Map() };
+    const day = days.get(date) ?? { total: 0, api: 0, billed: 0, devices: new Set(), accounts: new Map(), models: new Map() };
     days.set(date, day);
     const tokens = b.bucket.totalTokens;
     const account = accountOf(b.providerGroup, b.accountKey);
     day.total += tokens;
+    if (b.bucket.costBasis === 'billed') day.billed += b.bucket.estimatedCostUsd ?? 0;
+    else day.api += b.bucket.estimatedCostUsd ?? 0;
+    if (b.sourceType === 'cli') day.devices.add(b.deviceId);
     day.accounts.set(account, (day.accounts.get(account) ?? 0) + tokens);
     for (const [model, share] of mix.get(b.bucket) ?? [[null, 1] as [null, number]]) {
       const groups = day.models.get(model) ?? new Map<string, number>();
       day.models.set(model, groups.set(b.providerGroup, (groups.get(b.providerGroup) ?? 0) + tokens * share));
+      if (model !== null && tokens * share > 0 && (modelsSince === null || date < modelsSince)) modelsSince = date;
     }
     // shortcut: past 13 months a stored month reads as its 15th; exact once a first day is kept apart.
     const first = since.get(account);
@@ -197,6 +216,7 @@ export function buildDashboard(
   const lastMonths = (skip: number, count: number) => Array.from({ length: count }, (_, i) => monthShift(month, -(skip + count - 1 - i)));
   const firstDate = [...since.values()].sort()[0] ?? null;
 
+  const modelDevices = new Set(modelRows.map((m) => m.deviceId));
   const period = (grain: 'day' | 'month', keys: string[], previous: string[]): DashboardPeriod => {
     const keyOf = (date: string) => (grain === 'day' ? date : date.slice(0, 7));
     const points = new Map(keys.map((k) => [k, { total: null as number | null, models: new Map<string, number>() }]));
@@ -204,6 +224,9 @@ export function buildDashboard(
     const accounts = new Map<string, number>();
     const models = new Map<string | null, Map<string, number>>();
     let total = 0;
+    let api = 0;
+    let billed = 0;
+    const devices = new Set<string>();
     let previousTotal = 0;
     for (const [date, day] of days) {
       const point = points.get(keyOf(date));
@@ -213,6 +236,9 @@ export function buildDashboard(
       }
       point.total = (point.total ?? 0) + day.total;
       total += day.total;
+      api += day.api;
+      billed += day.billed;
+      for (const d of day.devices) devices.add(d);
       for (const [id, t] of day.accounts) accounts.set(id, (accounts.get(id) ?? 0) + t);
       for (const [model, groups] of day.models) {
         const into = models.get(model) ?? new Map<string, number>();
@@ -238,6 +264,9 @@ export function buildDashboard(
         return { date, totalTokens: p.total, topModels };
       }),
       totalTokens: total,
+      apiEquivalentCostUsd: Number(api.toFixed(4)),
+      billedCostUsd: Number(billed.toFixed(4)),
+      devicesWithoutModels: [...devices].filter((d) => !modelDevices.has(d)).length,
       previousTotalTokens: firstDate !== null && firstDate <= firstPrevious ? previousTotal : null,
       accounts: [...since]
         .map(([id, first]) => {
@@ -260,11 +289,11 @@ export function buildDashboard(
   const tokenDevices = new Set(
     buckets.filter((b) => b.sourceType === 'cli' && b.bucket.hourStartMs >= options.hoursFromMs).map((b) => b.deviceId),
   );
-  const modelDevices = new Set(modelRows.map((m) => m.deviceId));
   return {
     generatedAt: options.nowMs,
     today,
     since: firstDate,
+    modelsSince,
     devices: [...tokenDevices].sort().map((deviceId) => {
       const deviceName = options.deviceNames?.get(deviceId);
       return { deviceId, ...(deviceName ? { deviceName } : {}), models: modelDevices.has(deviceId) };

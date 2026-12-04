@@ -44,11 +44,28 @@ export function formatKoreanCount(tokens: number): string {
   return Math.round(n) >= 10_000 ? '1만' : grouped(n);
 }
 
-/** `1.2K`, `23.9M`, `1.38B` (as before), or the Korean units. */
+const INTL_UNITS: Array<[number, string]> = [
+  [1e12, 'T'],
+  [1e9, 'B'],
+  [1e6, 'M'],
+  [1e3, 'K'],
+];
+
+/**
+ * `840`, `1.2K`, `84M`, `320M`, `1.38B`, `1.24T` (#254): three significant digits, trailing zeros
+ * dropped, the same steps as the Korean units; a count that would round to 1,000 of a unit reads as
+ * 1 of the next. Or the Korean units. The home screen widgets' Swift and Kotlin copies change with
+ * the next store build.
+ */
 export function formatTokenCount(tokens: number, units: NumberUnits): string {
   if (units === 'ko') return formatKoreanCount(tokens);
-  if (tokens >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(2)}B`;
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
-  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
-  return String(Math.round(tokens));
+  const n = Math.max(0, tokens);
+  for (let i = 0; i < INTL_UNITS.length; i++) {
+    const [scale, unit] = INTL_UNITS[i]!;
+    if (n < scale) continue;
+    const x = n / scale;
+    if (x >= 999.5 && i > 0) return `${sig3(n / INTL_UNITS[i - 1]![0])}${INTL_UNITS[i - 1]![1]}`;
+    return `${sig3(x)}${unit}`;
+  }
+  return Math.round(n) >= 1_000 ? '1K' : String(Math.round(n));
 }
