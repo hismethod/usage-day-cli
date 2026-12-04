@@ -42,7 +42,9 @@ export function limitsSignature(payload: IngestPayload): string {
     ...s,
     windows: s.windows.map((w) => ({ ...w, resetsAt: resetMark(w) })),
   }));
-  return crypto.createHash('sha256').update(JSON.stringify(shown)).digest('hex').slice(0, 16);
+  // A reset credit spent or granted is news too (#246); the time it was read is not.
+  const credits = payload.resetCredits?.map(({ checkedAt: _at, ...c }) => c);
+  return crypto.createHash('sha256').update(JSON.stringify(credits?.length ? { shown, credits } : shown)).digest('hex').slice(0, 16);
 }
 
 /** Whether a push now would only repeat the last one, recently enough that the PC need not say it is still here. */

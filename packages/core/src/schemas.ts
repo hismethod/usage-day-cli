@@ -200,6 +200,19 @@ export const CollectorResultSchema = z
 
 export type CollectorResult = z.infer<typeof CollectorResultSchema>;
 
+/** A Codex account's reset credits as its PC read them (core reset-credit.ts). Numbers and a hash only. */
+export const ResetCreditReportSchema = z
+  .object({
+    providerGroup: z.literal('chatgpt'),
+    accountKey: ProviderIdSchema,
+    available: z.number().int().min(0).max(1000),
+    expiresAt: z.number().int().positive().nullable(),
+    checkedAt: z.number().int().positive(),
+    // A hash (core deriveAccountKey of `chatgpt-user:<id>`), never the id itself.
+    userKey: z.string().regex(/^acct-[0-9a-f]{8}$/, 'userKey must be a hash').optional(),
+  })
+  .strict();
+
 export const IngestPayloadSchema = z
   .object({
     schemaVersion: z.enum(['1.0', '1.1']).default('1.1'),
@@ -218,6 +231,8 @@ export const IngestPayloadSchema = z
      * refresh: an account removed from the dashboard earlier is accepted again.
      */
     reconnect: z.literal(true).optional(),
+    /** From a PC whose owner has `reset-credit` on: the reset credits of the Codex account it is signed in to. */
+    resetCredits: z.array(ResetCreditReportSchema).max(10).optional(),
   })
   .strict()
   .superRefine(addSensitiveDataIssues);

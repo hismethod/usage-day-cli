@@ -1,0 +1,240 @@
+/**
+ * Codex limit reset credits (#246): the PC that is signed in to a Codex account reads how many it has,
+ * and spends one when its owner confirms on the web or in the app. The phone and the web never hold
+ * the Codex login, so the use is carried to that PC: the screen makes one id for one confirmation, the
+ * server keeps it as the request's key, and the PC hands the same id to Codex as the idempotency key.
+ * A repeated tap, a retried request or a redelivery therefore asks Codex for the same one use.
+ */
+import { projectedFullAt, type ForecastPoint } from './limit-forecast.js';
+
+/** Only Codex (the `chatgpt` card) has reset credits a PC can read and use (Claude's are on claude.ai only). */
+export const RESET_CREDIT_GROUP = 'chatgpt';
+
+/** Where Claude's limit resets are seen and used: there is no API for them (Orca has none either, 2026-12-04). */
+export const CLAUDE_USAGE_URL = 'https://claude.ai/settings/usage';
+
+/** A request no PC took within this is not sent later: its PC is off (the screen says so). */
+export const RESET_DELIVER_MS = 10 * 60_000;
+/** A request a PC took and never answered: the screen stops waiting after this and says it got no answer. */
+export const RESET_ANSWER_MS = 5 * 60_000;
+/** A taken request still gets its answer (or its idempotent retry) for this long; no new one for the account meanwhile. */
+export const RESET_REDELIVER_MS = 24 * 3600_000;
+/**
+ * A taken request the server no longer hands out (past RESET_REDELIVER_MS, its PC removed, its account
+ * deleted) is closed as `unconfirmed` this long after, never sooner: a PC that took it last may still be
+ * asking Codex (RESET_FRESH_MS to start, 30 s for Codex to answer), and a new request must not be spent beside it.
+ */
+export const RESET_SETTLE_MS = 5 * 60_000;
+/**
+ * A PC asks Codex to spend a request only this soon after it asked the server for it, timed on clocks
+ * that keep running while it sleeps; later (the lid was shut), it waits for the server to hand it out again.
+ * 2 min + Codex's 30 s < RESET_SETTLE_MS: no request is spent once the server may have closed it and taken a new one.
+ */
+export const RESET_FRESH_MS = 2 * 60_000;
+/** How long a result stays on the card after it came. */
+export const RESET_RESULT_SHOWN_MS = 10 * 60_000;
+/** Counts read longer ago than this say when they were read. */
+export const RESET_CREDITS_STALE_MS = 30 * 60_000;
+
+/**
+ * What a use came to. The first four are Codex's own answers; `expired` is `no_credit` for a credit
+ * the person saw with an expiry already past; `account_changed` means the PC is signed in to another
+ * account now and nothing was spent; `failed` means Codex could not be asked or did not say.
+ */
+export const RESET_OUTCOMES = ['reset', 'nothing_to_reset', 'no_credit', 'already_redeemed', 'expired', 'account_changed', 'failed'] as const;
+export type ResetOutcome = (typeof RESET_OUTCOMES)[number];
+
+/**
+ * A request's place: waiting for its PC, taken by it, answered, never taken in time (`undelivered`, set
+ * when the next one is asked for), or taken and never answered (`unconfirmed`: whether it was spent is
+ * for the next count to tell). One account has at most one `pending` or `sent` at a time.
+ */
+export type ResetRequestStatus = 'pending' | 'sent' | 'done' | 'undelivered' | 'unconfirmed';
+
+/** Whether a request is still on its way: waiting within the delivery time, or taken and not answered. */
+export function resetRequestLive(req: { status: ResetRequestStatus; createdAt: number }, nowMs: number): boolean {
+  return req.status === 'sent' || (req.status === 'pending' && nowMs - req.createdAt < RESET_DELIVER_MS);
+}
+
+/** One Codex account's reset credits, as its PC read them (also the `resetCredits[]` of an ingest). */
+export interface ResetCreditReport {
+  providerGroup: typeof RESET_CREDIT_GROUP;
+  accountKey: string;
+  available: number;
+  /** The soonest expiry among the available ones (ms), null when Codex gave none. */
+  expiresAt: number | null;
+  checkedAt: number;
+  /**
+   * Which person of that account read them (a hash of the ChatGPT user id): a Team workspace is one
+   * account for everyone in it, so the PC also checks the person before spending one.
+   */
+  userKey?: string;
+}
+
+/** What `GET /v1/reset-credits` says per account. */
+export interface ResetCreditEntry extends ResetCreditReport {
+  /** What the PC that reads them is called (its owner's name for it, else its own). */
+  pcName: string | null;
+  /** Shown on the account's card while it holds (`resetSuggestion`); closing it is `POST /v1/reset-credits/prompts`. */
+  suggestion: ResetSuggestion | null;
+  request: {
+    id: string;
+    status: ResetRequestStatus;
+    outcome: ResetOutcome | null;
+    createdAt: number;
+    sentAt: number | null;
+    doneAt: number | null;
+  } | null;
+}
+
+/** What a screen shows under the count: nothing, the wait, or how the last use ended. */
+export type ResetPhase =
+  | { kind: 'idle' }
+  | { kind: 'waiting' }
+  | { kind: 'applying' }
+  | { kind: 'result'; result: ResetOutcome | 'undelivered' | 'no_answer' | 'unconfirmed' };
+
+export interface ResetCreditView {
+  count: number;
+  expiresAt: number | null;
+  /** When the count was read, if long enough ago to say so. */
+  staleSince: number | null;
+  phase: ResetPhase;
+  /** The use button is there and can be pressed. */
+  canUse: boolean;
+}
+
+/**
+ * The card's and the sheet's reading of one entry. A request still on its way keeps the button off;
+ * a result shows for a while; a request no PC took in time reads as 전하지 못했어요 and frees the button.
+ */
+export function resetCreditView(entry: ResetCreditEntry, nowMs: number): ResetCreditView {
+  const req = entry.request;
+  let phase: ResetPhase = { kind: 'idle' };
+  let busy = false;
+  if (req?.status === 'done' && req.outcome) {
+    if (nowMs - (req.doneAt ?? req.createdAt) < RESET_RESULT_SHOWN_MS) phase = { kind: 'result', result: req.outcome };
+  } else if (req?.status === 'pending' || req?.status === 'undelivered') {
+    if (resetRequestLive(req, nowMs)) [phase, busy] = [{ kind: 'waiting' }, true];
+    else if (nowMs - req.createdAt < RESET_DELIVER_MS + RESET_RESULT_SHOWN_MS) phase = { kind: 'result', result: 'undelivered' };
+  } else if (req?.status === 'sent') {
+    // Taken but unanswered: the PC may yet answer (the same use, never a second), so no new one meanwhile.
+    busy = nowMs - (req.sentAt ?? req.createdAt) < RESET_REDELIVER_MS;
+    phase = nowMs - (req.sentAt ?? req.createdAt) < RESET_ANSWER_MS ? { kind: 'applying' } : { kind: 'result', result: 'no_answer' };
+  } else if (req?.status === 'unconfirmed') {
+    if (nowMs - (req.doneAt ?? req.createdAt) < RESET_RESULT_SHOWN_MS) phase = { kind: 'result', result: 'unconfirmed' };
+  }
+  return {
+    count: entry.available,
+    expiresAt: entry.expiresAt,
+    staleSince: nowMs - entry.checkedAt > RESET_CREDITS_STALE_MS ? entry.checkedAt : null,
+    phase,
+    canUse: entry.available > 0 && !busy,
+  };
+}
+
+// ---------------------------------------------------------------- when a card suggests one
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+/**
+ * A card suggests a credit only when it is worth spending (#246, the admin: 써야 할 때만, 남발 금지).
+ * The pace is the lock-screen card's (#243): the same line (`projectedFullAt`) and the same three
+ * times, so the two never disagree about "runs out soon". Why each value: the issue's comment.
+ */
+export const RESET_SUGGEST = {
+  /** Runs out within this at its pace (server live-activity LIVE_SHOW_WITHIN_MS). */
+  fullWithinMs: 50 * MINUTE,
+  /** Once shown it stays while that is within this (LIVE_HIDE_AFTER_MS): one reading does not flicker it. */
+  keepWithinMs: 75 * MINUTE,
+  /** In use: the limit rose this recently (LIVE_STOP_MS); a full one is in the way whether or not. */
+  risingWithinMs: 20 * MINUTE,
+  /**
+   * Waiting would cost at least this share of the limit's window: an hour of a 5-hour limit, 34 hours
+   * of a week. Credits come about once a month and lapse in 30 days; a shorter wait is cheaper than one.
+   */
+  blockedShare: 0.2,
+  /** A credit about to lapse is said once, this long before (only when Codex says when). */
+  expiringWithinMs: 72 * HOUR,
+} as const;
+
+const WINDOW_MS: Record<string, number> = { session_5h: 5 * HOUR, weekly_7d: 7 * 24 * HOUR, monthly_30d: 30 * 24 * HOUR };
+
+/**
+ * The limits a credit restores, by plan (OpenAI, "How resets work in Codex"): Go its month, Pro its
+ * week, the others their 5 hours and week. A 5-hour limit of a Pro account is never a reason.
+ */
+export function restoredWindows(planLabel?: string): string[] {
+  const plan = (planLabel ?? '').toLowerCase();
+  if (plan === 'go') return ['monthly_30d'];
+  if (plan === 'pro') return ['weekly_7d'];
+  return ['session_5h', 'weekly_7d'];
+}
+
+/** One limit of the account as the server last stored it (alert_state): its newest reading, last rise and pace basis. */
+export interface ResetLimitState {
+  key: string;
+  usedPercent: number;
+  resetsAt: number | null;
+  /** When the reading last changed. */
+  lastRiseAt: number;
+  basis: ForecastPoint | null;
+}
+
+export type ResetSuggestion =
+  | { kind: 'pace'; cycle: string; windowKey: string; fullAt: number; resetsAt: number }
+  | { kind: 'full'; cycle: string; windowKey: string; resetsAt: number }
+  | { kind: 'expiring'; cycle: string; expiresAt: number };
+
+/** Which suggestion a cycle is: one per limit per reset, one per lapsing credit. */
+const cycleOf = (key: string, at: number) => `${key}:${Math.round(at / (10 * MINUTE))}`;
+
+/**
+ * The one suggestion a card may show for an account now, or none. `shownCycle`: the one already on
+ * screen (it stays a little longer than it takes to appear). The server shows each cycle once and
+ * never again after it is closed, used or no longer due.
+ */
+export function resetSuggestion(input: {
+  available: number;
+  expiresAt: number | null;
+  checkedAt: number;
+  planLabel?: string;
+  limits: readonly ResetLimitState[];
+  shownCycle: string | null;
+  nowMs: number;
+}): ResetSuggestion | null {
+  const { nowMs: now } = input;
+  const S = RESET_SUGGEST;
+  // No credit, or counts so old the PC that would spend one may be off.
+  if (input.available <= 0 || now - input.checkedAt > RESET_CREDITS_STALE_MS) return null;
+  let best: { s: ResetSuggestion; blocked: number } | null = null;
+  for (const lim of input.limits) {
+    const windowMs = WINDOW_MS[lim.key];
+    if (!windowMs || !restoredWindows(input.planLabel).includes(lim.key) || lim.resetsAt === null || lim.resetsAt <= now) continue;
+    const cycle = cycleOf(lim.key, lim.resetsAt);
+    let s: ResetSuggestion | null = null;
+    let blocked = 0;
+    if (lim.usedPercent >= 100) {
+      blocked = lim.resetsAt - now;
+      s = { kind: 'full', cycle, windowKey: lim.key, resetsAt: lim.resetsAt };
+    } else if (lim.basis && now - lim.lastRiseAt <= S.risingWithinMs) {
+      const fullAt = projectedFullAt(lim.basis, { usedPercent: lim.usedPercent, resetsAt: lim.resetsAt, at: lim.lastRiseAt });
+      const within = input.shownCycle === cycle ? S.keepWithinMs : S.fullWithinMs;
+      if (fullAt !== null && fullAt - now <= within) {
+        blocked = lim.resetsAt - Math.max(fullAt, now);
+        s = { kind: 'pace', cycle, windowKey: lim.key, fullAt: Math.round(fullAt), resetsAt: lim.resetsAt };
+      }
+    }
+    if (s && blocked >= S.blockedShare * windowMs && (!best || blocked > best.blocked)) best = { s, blocked };
+  }
+  if (best) return best.s;
+  const exp = input.expiresAt;
+  if (exp !== null && exp > now && exp - now <= S.expiringWithinMs) return { kind: 'expiring', cycle: cycleOf('expiry', exp), expiresAt: exp };
+  return null;
+}
+
+/** A confirmation's id: one per 사용하기 press, reused for every retry of that press. */
+export function isResetRequestId(id: unknown): id is string {
+  return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+}

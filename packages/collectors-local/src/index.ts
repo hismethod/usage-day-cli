@@ -10,6 +10,7 @@ import {
   type CollectorResult,
   type IngestPayload,
   type ProviderSnapshot,
+  type ResetCreditReport,
   type TimezoneOptions,
 } from '@ai-usage-widget/core';
 import { collectAntigravityLocal } from './antigravity.js';
@@ -19,6 +20,10 @@ import { collectGeminiLocal } from './gemini-local.js';
 import { collectOrcaAccounts } from './orca-accounts.js';
 import { clineTaskDirs, collectClineLocal, collectOpenCodeLocal } from './other-tools.js';
 import { claudeConfigs, codexHome, readClaudeCodeLogin, readCodexLogin } from './native-limits.js';
+import { readCodexResetCredits } from './codex-reset-credits.js';
+
+/** How often the live sync reads Codex reset credits (it starts Codex's app server): its idle limits pace. */
+export const RESET_CREDIT_READ_MS = 10 * 60_000;
 
 export const LOCAL_COLLECTOR_PROVIDERS = [
   'claude_code',
@@ -62,6 +67,13 @@ export interface CollectAllLocalOptions extends TimezoneOptions {
 export interface LimitsMemo {
   logins?: LocalCollectorOptions['logins'];
   orca?: CollectorResult[];
+  /**
+   * Codex reset credits (#246): read only once the server said its owner has them on (`on`), every
+   * RESET_CREDIT_READ_MS or at once when `due`. A failed read keeps the last count with its old time,
+   * so the screens can say how old it is rather than show a 0. The answers the server still needs are in
+   * the attempts file (codex-reset-credits owedResetAttempts), not here: they outlive the process.
+   */
+  resetCredit?: { on: boolean; reports?: ResetCreditReport[]; readAt?: number; due?: boolean };
 }
 
 export interface LocalCollectionBundle {
@@ -145,6 +157,14 @@ export async function collectAllLocal(
   });
   const snapshots: ProviderSnapshot[] = results.flatMap((r) => (r.snapshot ? [r.snapshot] : []));
 
+  const credits = options.limits?.memo.resetCredit;
+  if (credits?.on && providers.includes('codex') && collectorOptions.liveLimits && (credits.due || nowMs - (credits.readAt ?? 0) >= RESET_CREDIT_READ_MS)) {
+    const read = await readCodexResetCredits({ homeDir, env: collectorOptions.env ?? {}, nowMs: () => nowMs, fetchImpl: options.fetchImpl });
+    Object.assign(credits, { readAt: nowMs, due: false });
+    if ('accountKey' in read) credits.reports = [read];
+    else if (read.reason === 'no_account') credits.reports = [];
+  }
+
   const payload = IngestPayloadSchema.parse({
     schemaVersion: '1.1',
     deviceId: options.deviceId ?? createAnonymousDeviceId(),
@@ -153,6 +173,7 @@ export async function collectAllLocal(
     tzOffsetMinutes: tzCtx.tzOffsetMinutes,
     todayStartMs: tzCtx.todayStartMs,
     snapshots,
+    ...(credits?.on && credits.reports?.length ? { resetCredits: credits.reports } : {}),
   });
 
   return {
@@ -200,6 +221,21 @@ export {
   readClaudeCodeLogin,
   readCodexLogin,
 } from './native-limits.js';
+
+export {
+  codexCliCandidates,
+  markResetReported,
+  owedResetAttempts,
+  parseAppServerCredits,
+  parseWhamCredits,
+  readCodexResetCredits,
+  sleepStopwatch,
+  useCodexResetCredit,
+  type ResetCreditDeps,
+  type ResetRequest,
+  type ResetResult,
+  type RunAppServer,
+} from './codex-reset-credits.js';
 
 export {
   collectOrcaAccounts,

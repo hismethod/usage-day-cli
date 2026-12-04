@@ -57,6 +57,11 @@ export interface LiveDeps {
   signal: AbortSignal;
   startDelayMs?: number;
   now?: () => number;
+  /**
+   * Work between rounds on its own clock, never at the same time as one (the reset requests a screen
+   * sent, #246). `true`: the next round asks for limits at once.
+   */
+  side?: { everyMs: number; run: () => Promise<boolean> };
 }
 
 /** One live sync per home: a second start (cron every minute, a hand-run copy) leaves at once. */
@@ -156,10 +161,15 @@ export async function runLive(deps: LiveDeps): Promise<number> {
     // Log events do not cut this short: connect's own first sync may be reading the same logs.
     // The first round after it asks for limits too (limitsAt 0).
     await pause(deps.startDelayMs ?? LIVE_START_DELAY_MS, false);
+    let sideAt = 0;
     while (!deps.signal.aborted) {
+      if (deps.side && now() >= sideAt) {
+        sideAt = now() + deps.side.everyMs;
+        if (await deps.side.run().catch(() => false)) clock.limitsAt = 0;
+      }
       const next = liveNext(clock, now());
       if ('waitMs' in next) {
-        await pause(next.waitMs, true);
+        await pause(deps.side ? Math.min(next.waitMs, Math.max(0, sideAt - now())) : next.waitMs, true);
         continue;
       }
       const startedAt = now();

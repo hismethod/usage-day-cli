@@ -13,6 +13,7 @@ import {
 } from '@ai-usage-widget/core';
 import { deviceName, forgetThisComputer, refreshBackgroundJob, runConnect, runDisconnect, type CommandRunner } from './connect.js';
 import { runLive } from './live.js';
+import { RESET_REQUESTS_EVERY_MS, noteResetSwitch, serveResetRequests } from './reset-requests.js';
 import { networkReason, networkText, type NetworkReason } from './network.js';
 import { CLI_VERSION, UPDATE_CHECK_MS, confirmUpdate, installedCli, readUpdateState, updateCli } from './update.js';
 import { keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, writeSyncState } from './sync-state.js';
@@ -498,7 +499,7 @@ async function collectAndPush(
       return { error: `Cannot reach ${url}: ${networkText(reason, io.lang ?? 'en', new URL(url).host)}`, reason };
     }
 
-    let body: { accepted?: number; error?: string } = {};
+    let body: { accepted?: number; error?: string; resetCredit?: boolean } = {};
     try {
       body = (await response.json()) as typeof body;
     } catch {
@@ -509,6 +510,8 @@ async function collectAndPush(
       io.stdout('This computer was removed from your account. Stopped the background sync and deleted its settings.');
       return 'uninstalled';
     }
+    // Whether its owner has reset credits on (#246): the live sync then reads them and asks for uses.
+    if (live) noteResetSwitch(live.memo, response.status, body);
     if (!response.ok) return { error: describePushFailure(response.status, body.error), reason: 'server' };
     pushedThisRun = true;
     writeSyncState(
@@ -699,6 +702,18 @@ export async function runCli(
         dirs: localLogDirs(homeDir, path.resolve(homeDir) === path.resolve(os.homedir()) ? process.env : {}),
         signal: stop.signal,
         stderr: io.stderr,
+        side: {
+          everyMs: RESET_REQUESTS_EVERY_MS,
+          run: () =>
+            serveResetRequests({
+              base: buildIngestUrl(settings.server).replace(/\/v1\/ingest$/, ''),
+              token: settings.token,
+              homeDir,
+              memo,
+              fetchImpl: io.fetchImpl,
+              stderr: io.stderr,
+            }),
+        },
         // Windows: a log a tool holds open grows without a folder event; look at those written in the last hour.
         changed: (io.platform ?? process.platform) === 'win32' ? () => logsChangedSince(Date.now() - 3600_000) : undefined,
         round: async (refresh) => {
@@ -750,4 +765,5 @@ export async function runCli(
 }
 
 export { forgetThisComputer } from './connect.js';
+export { noteResetSwitch, serveResetRequests, RESET_REQUESTS_EVERY_MS } from './reset-requests.js';
 export { ALIVE_EVERY_MS, FULL_RESYNC_MS, keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, type PushPlan, type SyncState } from './sync-state.js';
