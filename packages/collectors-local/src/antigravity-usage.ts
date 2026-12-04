@@ -119,7 +119,7 @@ export interface AgyRun {
   timedOut: boolean;
 }
 
-/** One command's answer: `security` and `osascript` on macOS (tests stand in for them). */
+/** One command's answer: `security` and `osascript` on macOS, `cmdkey` on Windows (tests stand in for them). */
 export type Probe = (program: string, args: readonly string[], timeoutMs: number) => Promise<{ code: number | null; stdout: string }>;
 
 export interface AgyUsageDeps {
@@ -131,7 +131,7 @@ export interface AgyUsageDeps {
   platform?: NodeJS.Platform;
   /** Stands in for running agy (tests): this module's tests never start it. */
   run?: (program: string, args: readonly string[], timeoutMs: number) => Promise<AgyRun>;
-  /** Stands in for `security` / `osascript` (tests). */
+  /** Stands in for `security` / `osascript` / `cmdkey` (tests). */
   probe?: Probe;
 }
 
@@ -139,12 +139,20 @@ export { AGY_STATUSES, type AgyStatus } from '@ai-usage-widget/core';
 
 export type AgyUsageResult = { windows: UsageWindow[]; readAt: number } | { status: Exclude<AgyStatus, 'ok'>; evidence?: string };
 
-/** Where agy lives: PATH (a LaunchAgent's is short), then its installer's folder. */
+/**
+ * Where agy lives: PATH (a LaunchAgent's is short, and a sync started before agy was installed has
+ * the old one), then its installer's folder: `%LOCALAPPDATA%\agy\bin` on Windows (install.ps1, as
+ * Orca's windowsLocalAppDataBinDirectories), `~/.local/bin` elsewhere.
+ */
 export function agyCandidates(homeDir: string, env: Record<string, string | undefined>, platform: NodeJS.Platform = process.platform): string[] {
-  const name = platform === 'win32' ? 'agy.exe' : 'agy';
-  const dirs = [...(env.PATH ?? env.Path ?? '').split(platform === 'win32' ? ';' : ':').filter(Boolean), path.join(homeDir, '.local', 'bin')];
-  return [...new Set(dirs.map((dir) => path.join(dir, name)))].filter((file) => fs.existsSync(file));
+  const win = platform === 'win32';
+  const installed = win ? [env.LOCALAPPDATA, path.join(homeDir, 'AppData', 'Local')].filter(Boolean).map((dir) => path.join(dir!, 'agy', 'bin')) : [];
+  const dirs = [...(env.PATH ?? env.Path ?? '').split(win ? ';' : ':').filter(Boolean), ...installed, path.join(homeDir, '.local', 'bin')];
+  return [...new Set(dirs.map((dir) => path.join(dir, win ? 'agy.exe' : 'agy')))].filter((file) => fs.existsSync(file));
 }
+
+/** A Windows program by absolute path, so nothing of that name earlier on PATH answers (Orca's windowsSystem32Binary). */
+const system32 = (name: string) => path.win32.join(process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows', 'System32', name);
 
 /** Our own settings stay ours: agy gets the environment without this program's variables (review S10). */
 const agyEnv = (env: Record<string, string | undefined>) => ({
@@ -155,7 +163,9 @@ const agyEnv = (env: Record<string, string | undefined>) => ({
 /**
  * Runs agy and, past the deadline, ends its whole process tree (review S5): the group on macOS and
  * Linux (TERM, then KILL two seconds later), `taskkill /T` on Windows. It answers within the deadline
- * plus three seconds whatever agy does.
+ * plus three seconds whatever agy does. On Windows it starts as Orca's resolveSpawn starts it: hidden,
+ * no shell, not detached, no standard handle inherited, so Node adds CREATE_NO_WINDOW and no console
+ * flashes up even from a windowless parent; agy's own updater, which opened one (Orca #27390), is off.
  */
 export function runAgy(program: string, args: readonly string[], timeoutMs: number, env: Record<string, string | undefined>): Promise<AgyRun> {
   return new Promise((resolve) => {
@@ -170,7 +180,7 @@ export function runAgy(program: string, args: readonly string[], timeoutMs: numb
     child.stderr?.on('data', (c: Buffer) => (stderr = take(stderr, c)));
     const kill = (signal: NodeJS.Signals) => {
       try {
-        if (win) execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => undefined);
+        if (win) execFile(system32('taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => undefined);
         else if (child.pid) process.kill(-child.pid, signal);
       } catch {
         // Already gone.
@@ -221,19 +231,47 @@ const KEYCHAIN_LOCK_CHECK_JXA = [
 ].join('\n');
 const ITEM_NOT_FOUND = 44; // errSecItemNotFound
 
+/** agy's sign-in in Windows Credential Manager: go-keyring's generic credential `service:user` (Orca's native-windows-credentials.ts). */
+const AGY_WINDOWS_CREDENTIAL = 'gemini:antigravity';
+// A listed credential is an indented `<label>: <target>` line (`대상: gemini:antigravity` on Korean Windows 11,
+// seen in the VM for a CredWriteW generic credential, #285); some show `LegacyGeneric:target=<target>`. The
+// header names the target too, but never right after `:` or `=` at a line's end.
+const WINDOWS_ENTRY = new RegExp(`[:=][ \\t]*${AGY_WINDOWS_CREDENTIAL}[ \\t]*$`, 'im');
+
+/**
+ * What `cmdkey /list:gemini:antigravity` says: the credential is there, it is not (the listing came
+ * and has no indented entry at all, only its header and `* NONE *`), or no telling (failed, timed
+ * out, empty, or another credential only). Read by the target name and the layout alone, which no
+ * language changes; a listing piped as UTF-16 reads the same once its NULs go.
+ */
+export function windowsCredentialListed(listing: { code: number | null; stdout: string }): 'present' | 'absent' | 'unknown' {
+  const out = listing.stdout.replace(/\0/g, '');
+  if (listing.code !== 0 || !out.trim()) return 'unknown';
+  if (WINDOWS_ENTRY.test(out)) return 'present';
+  return /^[ \t]+\S/m.test(out) ? 'unknown' : 'absent';
+}
+
 /**
  * Whether agy holds a saved sign-in here, told without any prompt (review B2, Orca #54524), and what
  * marks it (its time), so a stop held for a sign-in lifts once that changes. In agy's own order, as
  * Orca's agy-credential-presence.ts (review N3): on macOS the keychain first, its item's attributes
  * (never its secret: no `-w`) and its lock state, so a locked keychain stops it even beside a token
- * file; then agy's file store. Elsewhere only the file store can be seen without a prompt (agy may
- * keep the sign-in in the system's credential store): without it, agy is not asked.
+ * file; on Windows Credential Manager (#285), which has no lock and no dialog, through cmdkey, which
+ * lists targets and never secrets; then agy's file store. Credential Manager gives no time, so there a
+ * stop lifts when the switch is turned on again, not on a new sign-in. On Linux only the file store
+ * can be seen without a prompt (agy may keep the sign-in in the Secret Service): without it, or when
+ * cmdkey cannot tell, agy is not asked.
  */
 export async function agySignIn(
   homeDir: string,
   platform: NodeJS.Platform = process.platform,
   probe: Probe = runQuiet,
 ): Promise<{ evidence: string } | { status: 'signed_out' | 'keychain_locked' | 'cannot_check' }> {
+  let windows: ReturnType<typeof windowsCredentialListed> | undefined;
+  if (platform === 'win32') {
+    windows = windowsCredentialListed(await probe(system32('cmdkey.exe'), [`/list:${AGY_WINDOWS_CREDENTIAL}`], 5_000));
+    if (windows === 'present') return { evidence: 'wincred' };
+  }
   if (platform === 'darwin') {
     const item = await probe('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity'], 3_000);
     if (item.code === 0 && item.stdout) {
@@ -252,7 +290,7 @@ export async function agySignIn(
   } catch {
     // No file store.
   }
-  return { status: platform === 'darwin' ? 'signed_out' : 'cannot_check' };
+  return { status: platform === 'darwin' || windows === 'absent' ? 'signed_out' : 'cannot_check' };
 }
 
 /**

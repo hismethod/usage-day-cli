@@ -301,6 +301,7 @@ export {
   readAgyState,
   readAgyUsage,
   runAgy,
+  windowsCredentialListed,
   writeAgyState,
   type AgyRun,
   type AgyState,
@@ -314,9 +315,10 @@ export interface CollectMachineOptions extends CollectAllLocalOptions {
   includeOrca?: boolean;
   /** Stands in for `orca account list --json` (tests). */
   runOrcaAccountList?: () => Promise<string>;
-  /** Stands in for running agy, and for `security` / `osascript` (tests). */
+  /** Stand in for running agy, for `security` / `osascript` / `cmdkey`, and for the system (tests). */
   runAgy?: AgyUsageDeps['run'];
   agyProbe?: Probe;
+  agyPlatform?: NodeJS.Platform;
 }
 
 /**
@@ -428,7 +430,7 @@ async function agyLimits(
   if (due && !orca.has) {
     // Written before it runs: a crash mid-read still counts as the run, and no record means no run (review N2).
     if (!writeAgyState(homeDir, { ...state, lastRunAt: nowMs })) return undefined;
-    const read = await readAgyUsage({ homeDir, nowMs, since: asked.since, env: options.env, run: options.runAgy, probe: options.agyProbe }, state.hold);
+    const read = await readAgyUsage({ homeDir, nowMs, since: asked.since, env: options.env, platform: options.agyPlatform, run: options.runAgy, probe: options.agyProbe }, state.hold);
     state = { ...readAgyState(homeDir), lastRunAt: nowMs };
     const status = 'windows' in read ? 'ok' : read.status;
     // A status that stays is not news (review N6): its first time is kept, so the server is told once.
