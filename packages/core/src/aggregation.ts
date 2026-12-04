@@ -668,6 +668,21 @@ export interface StoredDeviceSnapshot {
   snapshot: ProviderSnapshot;
   /** When the server last stored it (newer means the collector's current choice of key). */
   ingestedAt?: number;
+  /** When its limits were read, when before `snapshot.updatedAt`: kept from a read that later failed (#302). */
+  limitsAt?: number;
+}
+
+/** A week: how long limits kept without a reset time stand (the longest regular window). */
+const KEPT_WITHOUT_RESET_MS = 7 * DAY_MS;
+
+/**
+ * Whether limits kept from a read that later failed (#302) are over: every one of them has reset, so
+ * no number in them is true any more (one without a reset time: a week after the read). Until then
+ * they show as any reading, then grey with the stopped line from an hour (#262); after, the card
+ * has them no more, nor their plan (a PC signed out keeps no card or plan check forever).
+ */
+export function keptLimitsOver(windows: ReadonlyArray<{ resetsAt: number | null }>, limitsAt: number, nowMs: number): boolean {
+  return windows.every((w) => (w.resetsAt ?? limitsAt + KEPT_WITHOUT_RESET_MS) <= nowMs);
 }
 
 /**
@@ -1227,12 +1242,16 @@ export function buildMergedWidgetSummary(
     const accountLabel = sortedSources.find((item) => item.snapshot.accountLabel)?.snapshot
       .accountLabel;
 
-    // Build source details
+    // Build source details. A source's limits are as old as their read (#302), its tokens as its snapshot.
+    const limitsAtOf = new Map<ProviderSourceDetail, number>();
     const sourceDetails: ProviderSourceDetail[] = sortedSources.map((item) => {
       const snap = item.snapshot;
       const freshness = computeFreshness(snap.updatedAt, nowMs, staleThresholdMs);
-      const evalWindows = snap.windows.map((w) =>
-        evaluateUsageWindow(w, snap.updatedAt, nowMs, staleThresholdMs),
+      const limitsAt = Math.min(item.limitsAt ?? snap.updatedAt, snap.updatedAt);
+      const over = item.limitsAt !== undefined && keptLimitsOver(snap.windows, limitsAt, nowMs);
+      const planLabel = over ? undefined : snap.planLabel;
+      const evalWindows = (over ? [] : snap.windows).map((w) =>
+        evaluateUsageWindow(w, limitsAt, nowMs, staleThresholdMs),
       );
       const srcKey = sourceKey(item.deviceId, snap.providerId, snap.sourceType, snap.accountKey);
       const srcBuckets = bucketIndexBySource.get(srcKey);
@@ -1248,12 +1267,12 @@ export function buildMergedWidgetSummary(
         resolvedTokens = redactCostFromSummaries(resolvedTokens);
       }
 
-      return {
+      const detail: ProviderSourceDetail = {
         deviceId: item.deviceId,
         providerId: snap.providerId,
         displayName: snap.displayName,
         sourceType: snap.sourceType,
-        ...(snap.planLabel ? { planLabel: snap.planLabel } : {}),
+        ...(planLabel ? { planLabel } : {}),
         updatedAt: snap.updatedAt,
         isStale: freshness.isStale,
         ageMs: freshness.ageMs,
@@ -1261,6 +1280,8 @@ export function buildMergedWidgetSummary(
         ...(resolvedTokens ? { tokens: resolvedTokens } : {}),
         ...(snap.balance ? { balance: snap.balance } : {}),
       };
+      limitsAtOf.set(detail, limitsAt);
+      return detail;
     });
 
     // Merge quota windows: for each window key, select the best window
@@ -1280,7 +1301,7 @@ export function buildMergedWidgetSummary(
         if (!prev) {
           chosenWindowsByKey.set(win.key, {
             evaluated: win,
-            updatedAt: detail.updatedAt,
+            updatedAt: limitsAtOf.get(detail)!,
             priority,
           });
           continue;
@@ -1289,12 +1310,12 @@ export function buildMergedWidgetSummary(
         const prevRank = windowRank(prev.evaluated.windowStatus);
         const isBetter =
           currRank > prevRank ||
-          (currRank === prevRank && detail.updatedAt > prev.updatedAt) ||
-          (currRank === prevRank && detail.updatedAt === prev.updatedAt && priority > prev.priority);
+          (currRank === prevRank && limitsAtOf.get(detail)! > prev.updatedAt) ||
+          (currRank === prevRank && limitsAtOf.get(detail)! === prev.updatedAt && priority > prev.priority);
         if (isBetter) {
           chosenWindowsByKey.set(win.key, {
             evaluated: win,
-            updatedAt: detail.updatedAt,
+            updatedAt: limitsAtOf.get(detail)!,
             priority,
           });
         }
@@ -1325,10 +1346,12 @@ export function buildMergedWidgetSummary(
       tokenSetsToMerge.length > 0 ? mergeTokenSummariesList(tokenSetsToMerge) : null;
 
     // Pick newest plan label & balance (preferring non-API subscription plan labels over generic 'API')
-    const subscriptionPlanSource = sourceDetails.find(
+    // A plan is read with the limits: the newest read (#302), not the newest tokens.
+    const byRead = [...sourceDetails].sort((a, b) => limitsAtOf.get(b)! - limitsAtOf.get(a)!);
+    const subscriptionPlanSource = byRead.find(
       (s) => s.planLabel && s.sourceType !== 'api_key',
     );
-    const anyPlanSource = sourceDetails.find((s) => s.planLabel);
+    const anyPlanSource = byRead.find((s) => s.planLabel);
     const newestPlan = subscriptionPlanSource?.planLabel ?? anyPlanSource?.planLabel;
     // A bare `Team` (the phone and Orca cannot tell standard from premium) keeps the kind another
     // source of this account read in the last week (#258); an older reading may predate a change.
@@ -1350,7 +1373,11 @@ export function buildMergedWidgetSummary(
       staleThresholdMs,
     });
 
-    const limitsSource = sourceDetails.find((s) => s.windows.length > 0);
+    // The source whose limits were read last (sources are newest first by their snapshot).
+    const limitsSource = sourceDetails
+      .filter((s) => s.windows.length > 0)
+      .reduce<ProviderSourceDetail | undefined>((best, s) => (!best || limitsAtOf.get(s)! > limitsAtOf.get(best)! ? s : best), undefined);
+    const limitsAt = limitsSource ? limitsAtOf.get(limitsSource)! : 0;
     const primarySource = limitsSource ?? newestSource;
 
     const cardWindowStatus: WindowStatus | null = primaryWindow
@@ -1388,10 +1415,10 @@ export function buildMergedWidgetSummary(
       primaryWindow,
       sources: sourceDetails,
       // Tokens can keep a card fresh while its limits stopped: say since when, and whether the device went quiet or only that source.
-      ...(options.limitsStopped && limitsSource?.isStale
+      ...(options.limitsStopped && limitsSource && computeFreshness(limitsAt, nowMs, staleThresholdMs).isStale
         ? {
             limitsStopped: {
-              since: limitsSource.updatedAt,
+              since: limitsAt,
               sourceType: limitsSource.sourceType,
               deviceQuiet: nowMs - (deviceSeenAt.get(limitsSource.deviceId) ?? 0) >= staleThresholdMs,
             },

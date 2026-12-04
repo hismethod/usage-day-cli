@@ -27,6 +27,7 @@ import {
   readClaudeCodeLogin,
   readClaudeTeamPlans,
   readCodexLogin,
+  readOwnLoginIds,
   withClaudeTeamPlans,
 } from './native-limits.js';
 import { readCodexResetCredits } from './codex-reset-credits.js';
@@ -339,17 +340,17 @@ export interface CollectMachineOptions extends CollectAllLocalOptions {
  */
 export async function collectMachine(options: CollectMachineOptions = {}): Promise<LocalCollectionBundle> {
   const memo = options.limits?.memo;
+  const homeDir = options.homeDir ?? os.homedir();
+  const env = options.env ?? (path.resolve(homeDir) === path.resolve(os.homedir()) ? process.env : {});
   // Orca turned off: no Orca answer, as if it gave nothing (agy can still be asked, #257).
   const orca =
     options.includeOrca === false
       ? { results: [], antigravity: undefined }
       : !options.limits?.refresh && memo?.orca
       ? { results: memo.orca, antigravity: memo.orcaAntigravity, hasAntigravity: memo.orcaHasAntigravity }
-      : await readOrcaAccounts({ nowMs: options.nowMs, runOrcaAccountList: options.runOrcaAccountList });
+      : await readOrcaAccounts({ nowMs: options.nowMs, runOrcaAccountList: options.runOrcaAccountList, ownLogins: readOwnLoginIds(homeDir, env) });
   if (memo) Object.assign(memo, { orca: orca.results, orcaAntigravity: orca.antigravity, orcaHasAntigravity: orca.hasAntigravity });
   // Orca says only `Team`: Claude Code's own state file says which Team plan (#258).
-  const homeDir = options.homeDir ?? os.homedir();
-  const env = options.env ?? (path.resolve(homeDir) === path.resolve(os.homedir()) ? process.env : {});
   const plans = teamPlans(options, homeDir, env);
   const orcaResults = orca.results.map((r) => (r.snapshot ? { ...r, snapshot: withClaudeTeamPlans([r.snapshot], plans)[0]! } : r));
   const orcaSnapshots = orcaResults.flatMap((r) => (r.snapshot ? [r.snapshot] : []));

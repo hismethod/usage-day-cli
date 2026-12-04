@@ -280,6 +280,47 @@ export function readClaudeTeamPlans(homeDir: string, env: LiveLimitOptions['env'
   return plans;
 }
 
+/**
+ * Where a person sets a variable for the programs they start: the shell's startup files. Orca reads
+ * `CLAUDE_CONFIG_DIR` from the login shell's environment (its claude-profile-router), which this
+ * background job does not share.
+ */
+const SHELL_STARTUP_FILES = ['.zshenv', '.zprofile', '.zshrc', '.zlogin', '.bash_profile', '.bash_login', '.bashrc', '.profile', '.config/fish/config.fish'];
+
+/**
+ * Which account this PC's own logins are, from their files only (no Keychain, no request): the
+ * Claude organisation in Claude Code's state file, the ChatGPT account in Codex's `auth.json`. Orca
+ * reads the same files for its "system-default" account but names Claude's only when it also has
+ * accounts of its own (#303); this names it the same way when Orca does not.
+ *
+ * Only when the file is surely the one Orca read (review of #307): none of the variables that move
+ * it (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_CUSTOM_OAUTH_URL`, `CODEX_HOME`) is set here or in the
+ * shell's startup files. Set anywhere, Orca may read another folder than this job, and a reading
+ * under the wrong account is worse than the default card.
+ */
+export function readOwnLoginIds(homeDir: string, env: LiveLimitOptions['env']): Partial<Record<'claude' | 'codex', { accountKey: string; accountAliases?: string[] }>> {
+  // A startup file that is a link is not followed: it may lead into a protected folder (Documents,
+  // iCloud) whose read asks the person on macOS, and one not read cannot rule a variable out.
+  const linked = SHELL_STARTUP_FILES.some((f) => {
+    try {
+      return fs.lstatSync(path.join(homeDir, f)).isSymbolicLink();
+    } catch {
+      return false;
+    }
+  });
+  const startup = linked ? '' : SHELL_STARTUP_FILES.map((f) => readText(path.join(homeDir, f)) ?? '').join('\n');
+  const moved = (...names: string[]) => linked || names.some((n) => env[n]?.trim() || startup.includes(n));
+  // Orca's and Claude Code's state file: the old `~/.claude/.config.json` while it exists, else `~/.claude.json`.
+  const legacy = path.join(homeDir, '.claude', '.config.json');
+  const state = fs.existsSync(legacy) ? legacy : path.join(homeDir, '.claude.json');
+  const org = moved('CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_CUSTOM_OAUTH_URL') ? undefined : (readJson(state)?.oauthAccount as { organizationUuid?: unknown } | undefined)?.organizationUuid;
+  const chatgpt = moved('CODEX_HOME') ? undefined : (readJson(path.join(homeDir, '.codex', 'auth.json'))?.tokens as { account_id?: unknown } | undefined)?.account_id;
+  return {
+    ...(typeof org === 'string' && org.length > 0 ? { claude: accountIdentity('claude', org) } : {}),
+    ...(typeof chatgpt === 'string' && chatgpt.length > 0 ? { codex: accountIdentity('chatgpt', chatgpt) } : {}),
+  };
+}
+
 /** A bare `Team` card (Orca's, or an expired login's) gets the kind its login's state file says. */
 export function withClaudeTeamPlans<T extends { providerGroup?: string; accountKey?: string; planLabel?: string }>(snapshots: T[], plans: Map<string, string>): T[] {
   return snapshots.map((s) => {

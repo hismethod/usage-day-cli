@@ -152,6 +152,7 @@ function nativeAccountId(
   result: Record<string, unknown>,
   field: (typeof SERVICES)[number]['field'],
   orcaId: string | undefined,
+  ownLogins: OwnLogins,
 ): { accountKey: string; accountAliases?: string[] } | undefined {
   const section = result[field] as
     | {
@@ -164,11 +165,13 @@ function nativeAccountId(
   const listed = section?.accounts?.find((a) => a.id === orcaId);
   const pick = (value: unknown, service: 'claude' | 'chatgpt' | 'google') =>
     typeof value === 'string' && value.length > 0 ? accountIdentity(service, value) : undefined;
+  // This PC's own login without Orca's id (Claude's when Orca has no accounts of its own, #303): the id
+  // its own files give, which is what Orca reads there.
   if (field === 'claude') {
-    return pick(isSystem ? section?.systemDefaultOrganizationUuid : listed?.organizationUuid, 'claude');
+    return pick(isSystem ? section?.systemDefaultOrganizationUuid : listed?.organizationUuid, 'claude') ?? (isSystem ? ownLogins.claude : undefined);
   }
   if (field === 'codex') {
-    return pick(isSystem ? section?.systemDefault?.providerAccountId : listed?.providerAccountId, 'chatgpt');
+    return pick(isSystem ? section?.systemDefault?.providerAccountId : listed?.providerAccountId, 'chatgpt') ?? (isSystem ? ownLogins.codex : undefined);
   }
   if (field === 'antigravity') return pick(listed?.subject, 'google');
   return undefined;
@@ -180,7 +183,7 @@ function nativeAccountId(
  * this machine they are labelled by plan ("Max 20x", "Team"), which reads the same on every
  * machine; the dashboard alias, once set, wins.
  */
-export function parseOrcaAccountList(json: unknown, nowMs = Date.now()): CollectorResult[] {
+export function parseOrcaAccountList(json: unknown, nowMs = Date.now(), ownLogins: OwnLogins = {}): CollectorResult[] {
   const root = json as {
     ok?: unknown;
     result?: Record<string, unknown> & { rateLimits?: Record<string, unknown> };
@@ -218,7 +221,7 @@ export function parseOrcaAccountList(json: unknown, nowMs = Date.now()): Collect
     const usedLabels = new Set<string>();
 
     accounts.forEach(({ limits, windows, id }, index) => {
-      const native = nativeAccountId(result, service.field, id);
+      const native = nativeAccountId(result, service.field, id, ownLogins);
       // Without the service's id (older Orca, Gemini), fall back to the previous rule: the
       // machine's own login and a lone account use the default card.
       const accountKey = native
@@ -344,8 +347,12 @@ export async function isOrcaCliAvailable(): Promise<boolean> {
   }
 }
 
+/** This PC's own Claude Code and Codex logins, by their files (native-limits readOwnLoginIds). */
+type OwnLogins = Partial<Record<'claude' | 'codex', { accountKey: string; accountAliases?: string[] }>>;
+
 export interface CollectOrcaAccountsOptions {
   nowMs?: number;
+  ownLogins?: OwnLogins;
   /** Returns the raw `orca account list --json` output; injected by tests. */
   runOrcaAccountList?: () => Promise<string>;
 }
@@ -394,5 +401,5 @@ export async function readOrcaAccounts(
     return { results: [unavailable('orca', 'orca_cli_returned_invalid_json')] };
   }
   const antigravity = orcaAgyAccount(json);
-  return { results: parseOrcaAccountList(json, options.nowMs), ...(antigravity ? { antigravity } : {}), hasAntigravity: orcaHasAntigravity(json) };
+  return { results: parseOrcaAccountList(json, options.nowMs, options.ownLogins), ...(antigravity ? { antigravity } : {}), hasAntigravity: orcaHasAntigravity(json) };
 }
