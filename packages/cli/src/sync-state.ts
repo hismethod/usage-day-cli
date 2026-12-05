@@ -132,8 +132,10 @@ export function keepTokenKeys(
   const pinned = (s: Snapshot) => orca === 'answered' && antigravityKey !== undefined && tokenStream(s) === ANTIGRAVITY_TOKEN_STREAM;
   const snapshots = payload.snapshots.flatMap((s): Snapshot[] => {
     const key = pinned(s) ? antigravityKey : remembered[tokenStream(s)];
-    // The key given now stands when Orca listed the service, or the tool knows its own account.
-    const follow = !pinned(s) && orca === 'answered' && key !== ALL_ACCOUNTS_KEY && (listed.has(s.providerGroup ?? s.providerId) || s.accountKey !== undefined);
+    // The key given now stands when Orca listed the service, or the tool knows its own account. All
+    // accounts holds, except for Antigravity: one agy sign-in per PC, and the collector says each round
+    // whether Orca's saved accounts make it several (#319).
+    const follow = !pinned(s) && orca === 'answered' && (key !== ALL_ACCOUNTS_KEY || tokenStream(s) === ANTIGRAVITY_TOKEN_STREAM) && (listed.has(s.providerGroup ?? s.providerId) || s.accountKey !== undefined);
     if (key === undefined || follow) return [s];
     if (!carriesTokens(s) || key === (s.accountKey ?? '')) return [s];
     const { tokens, hourlyBuckets, modelDays, accountKey: _key, accountLabel: _label, planLabel: _plan, balance: _balance, ...common } = s;

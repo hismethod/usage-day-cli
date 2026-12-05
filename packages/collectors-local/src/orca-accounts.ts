@@ -46,7 +46,9 @@ interface OrcaExtraAccount {
 const SERVICES = [
   { field: 'claude', extras: 'inactiveClaudeAccounts', providerId: 'claude', group: 'claude', name: 'Claude' },
   { field: 'codex', extras: 'inactiveCodexAccounts', providerId: 'codex', group: 'chatgpt', name: 'Codex' },
-  { field: 'antigravity', extras: 'antigravityAccounts', providerId: 'antigravity', group: 'antigravity', name: 'Antigravity' },
+  // Orca reads only agy's current sign-in; its saved accounts carry the last reading they had as that
+  // one, already sent then: sent again, the same account came twice (#319).
+  { field: 'antigravity', extras: null, providerId: 'antigravity', group: 'antigravity', name: 'Antigravity' },
   { field: 'gemini', extras: null, providerId: 'gemini', group: 'gemini', name: 'Gemini' },
 ] as const;
 
@@ -221,7 +223,10 @@ export function parseOrcaAccountList(json: unknown, nowMs = Date.now(), ownLogin
     const usedLabels = new Set<string>();
 
     accounts.forEach(({ limits, windows, id }, index) => {
-      const native = nativeAccountId(result, service.field, id, ownLogins);
+      // Antigravity's reading is agy's current sign-in: the saved account Orca has active, else the one
+      // Orca says agy is signed in to; neither known (Orca forgets it whenever agy rewrites its sign-in
+      // on macOS, until it reads it again), none, and the server files it by its reset times (#319).
+      const native = nativeAccountId(result, service.field, id, ownLogins) ?? (service.field === 'antigravity' ? orcaAgyAccount(json) : undefined);
       // Without the service's id (older Orca, Gemini), fall back to the previous rule: the
       // machine's own login and a lone account use the default card.
       const accountKey = native
@@ -386,7 +391,7 @@ export function orcaHasAntigravity(json: unknown): boolean {
 /** `collectOrcaAccounts`, the account agy is signed in to (`orcaAgyAccount`) and whether Orca has Antigravity's limits in hand. */
 export async function readOrcaAccounts(
   options: CollectOrcaAccountsOptions = {},
-): Promise<{ results: CollectorResult[]; antigravity?: { accountKey: string; accountAliases?: string[] }; hasAntigravity?: boolean }> {
+): Promise<{ results: CollectorResult[]; antigravity?: { accountKey: string; accountAliases?: string[] }; hasAntigravity?: boolean; antigravitySaved?: number }> {
   let raw: string;
   try {
     raw = await (options.runOrcaAccountList ?? (() => runOrcaCli(['account', 'list', '--json'], 30_000)))();
@@ -401,5 +406,11 @@ export async function readOrcaAccounts(
     return { results: [unavailable('orca', 'orca_cli_returned_invalid_json')] };
   }
   const antigravity = orcaAgyAccount(json);
-  return { results: parseOrcaAccountList(json, options.nowMs, options.ownLogins), ...(antigravity ? { antigravity } : {}), hasAntigravity: orcaHasAntigravity(json) };
+  const saved = (json as { result?: { antigravity?: { accounts?: unknown } } } | null)?.result?.antigravity?.accounts;
+  return {
+    results: parseOrcaAccountList(json, options.nowMs, options.ownLogins),
+    ...(antigravity ? { antigravity } : {}),
+    hasAntigravity: orcaHasAntigravity(json),
+    antigravitySaved: Array.isArray(saved) ? saved.length : 0,
+  };
 }

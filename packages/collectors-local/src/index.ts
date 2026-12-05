@@ -89,6 +89,8 @@ export interface LimitsMemo {
   /** The account agy is signed in to, as Orca tells it, and whether Orca has Antigravity's limits in hand: same refresh as `orca`. */
   orcaAntigravity?: { accountKey: string; accountAliases?: string[] };
   orcaHasAntigravity?: boolean;
+  /** How many Antigravity accounts Orca has saved: more than one, this PC's logs may be any of them (#319). */
+  orcaAntigravitySaved?: number;
   /**
    * The server's answer about reading Antigravity's limits from agy (#257), asked just before a read
    * would be due (cli agy-switch.ts): on from `since`, or off (0), and when it answered. agy runs only
@@ -349,9 +351,9 @@ export async function collectMachine(options: CollectMachineOptions = {}): Promi
     options.includeOrca === false
       ? { results: [], antigravity: undefined }
       : !options.limits?.refresh && memo?.orca
-      ? { results: memo.orca, antigravity: memo.orcaAntigravity, hasAntigravity: memo.orcaHasAntigravity }
+      ? { results: memo.orca, antigravity: memo.orcaAntigravity, hasAntigravity: memo.orcaHasAntigravity, antigravitySaved: memo.orcaAntigravitySaved }
       : await readOrcaAccounts({ nowMs: options.nowMs, runOrcaAccountList: options.runOrcaAccountList, ownLogins: readOwnLoginIds(homeDir, env) });
-  if (memo) Object.assign(memo, { orca: orca.results, orcaAntigravity: orca.antigravity, orcaHasAntigravity: orca.hasAntigravity });
+  if (memo) Object.assign(memo, { orca: orca.results, orcaAntigravity: orca.antigravity, orcaHasAntigravity: orca.hasAntigravity, orcaAntigravitySaved: orca.antigravitySaved });
   // Orca says only `Team`: Claude Code's own state file says which Team plan (#258).
   const plans = teamPlans(options, homeDir, env);
   const orcaResults = orca.results.map((r) => (r.snapshot ? { ...r, snapshot: withClaudeTeamPlans([r.snapshot], plans)[0]! } : r));
@@ -367,7 +369,10 @@ export async function collectMachine(options: CollectMachineOptions = {}): Promi
     const { planLabel: _plan, balance: _balance, accountKey: _key, accountLabel: _label, ...tokensOnly } = s;
     const local = { ...tokensOnly, windows: [] };
     if (options.accountKey) return { ...local, accountKey: options.accountKey, ...(s.accountLabel ? { accountLabel: s.accountLabel } : {}) };
-    if (accounts.length > 1) return { ...local, accountKey: ALL_ACCOUNTS_KEY, accountLabel: 'All accounts' };
+    // Several accounts read on this PC share its logs. Orca reads one Antigravity account a round, so
+    // there it is the accounts Orca has saved that can be several (#319).
+    const several = accounts.length > 1 || ((s.providerGroup ?? s.providerId) === 'antigravity' && (orca.antigravitySaved ?? 0) > 1);
+    if (several) return { ...local, accountKey: ALL_ACCOUNTS_KEY, accountLabel: 'All accounts' };
     return accounts[0]!.accountKey ? { ...local, accountKey: accounts[0]!.accountKey } : local;
   };
   // Antigravity's limits from agy, only where Orca has none in hand: one way per round (#257). On a
