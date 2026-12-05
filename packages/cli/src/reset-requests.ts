@@ -52,13 +52,24 @@ export async function serveResetRequests(deps: ServeResetDeps): Promise<boolean>
   if (!res.ok) return false;
   const { requests } = (await res.json()) as { requests?: ResetRequest[] };
   if (!requests?.length) return false;
+  // Asked right before each use (#256). Only the server's own yes: a server from before this question
+  // answers 404, and a PC that meets one (a rollback) spends nothing.
+  const stillHandedOut = async (id: string) => {
+    const held = await fetchFn(`${deps.base}/v1/device/reset-requests/${encodeURIComponent(id)}`, { headers, signal: AbortSignal.timeout(10_000) });
+    return held.ok && ((await held.json().catch(() => null)) as { live?: unknown } | null)?.live === true;
+  };
   for (const request of requests) {
-    const result = await (deps.use ?? useCodexResetCredit)(request, { homeDir: deps.homeDir, env: deps.env ?? (deps.homeDir === os.homedir() ? process.env : {}), fetchImpl: deps.fetchImpl, sinceHandedOut });
+    // How long after it was taken each step ended (#256): sync.log shows where a slow PC spends its 2 minutes.
+    const steps: string[] = [];
+    const step = (name: string, ms: number) => steps.push(`${name} ${(ms / 1000).toFixed(1)} s`);
+    const result = await (deps.use ?? useCodexResetCredit)(request, { homeDir: deps.homeDir, env: deps.env ?? (deps.homeDir === os.homedir() ? process.env : {}), fetchImpl: deps.fetchImpl, sinceHandedOut, stillHandedOut, step });
     if (result.credits) credits.reports = [result.credits];
-    deps.stderr?.(`${new Date().toISOString()} Reset credit request ${request.id.slice(0, 8)}: ${result.unknown ? 'no answer from Codex yet' : result.outcome}`);
-    // Codex did not say whether it spent one: no answer goes up (the screen keeps waiting and takes no new
-    // one for the account); the server hands this id back and it is asked again with the same key.
-    if (result.unknown) continue;
+    const said = result.unknown ? 'no answer from Codex yet' : result.again ? 'too late to start, again if handed out in time' : result.outcome;
+    deps.stderr?.(`${new Date().toISOString()} Reset credit request ${request.id.slice(0, 8)}: ${said}${steps.length ? ` (${steps.join(', ')} after taken)` : ''}`);
+    // Codex did not say whether it spent one, or was never asked in time: no answer goes up (the screen keeps
+    // waiting and takes no new one for the account); the server hands this id back, and it is asked again
+    // with the same key, or started over while a first try may still start.
+    if (result.unknown || result.again) continue;
     const sent = await fetchFn(`${deps.base}/v1/device/reset-requests/${encodeURIComponent(request.id)}`, {
       method: 'POST',
       headers: { ...headers, 'content-type': 'application/json' },

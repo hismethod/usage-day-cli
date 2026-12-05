@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { accountKeyFor, deriveAccountKey, isSensitiveDataFree, RESET_CREDIT_GROUP, RESET_FRESH_MS, RESET_REDELIVER_MS, type ResetCreditItem, type ResetCreditReport, type ResetOutcome } from '@ai-usage-widget/core';
+import { accountKeyFor, deriveAccountKey, isSensitiveDataFree, RESET_ANSWER_MS, RESET_CREDIT_GROUP, RESET_FRESH_MS, RESET_REDELIVER_MS, type ResetCreditItem, type ResetCreditReport, type ResetOutcome } from '@ai-usage-widget/core';
 import { codexHome } from './native-limits.js';
 
 /**
@@ -61,12 +61,29 @@ export interface ResetCreditDeps {
   sleep?: (ms: number) => Promise<void>;
   /** Time since the PC asked the server for this request (a `sleepStopwatch` started then); default: since the use began. */
   sinceHandedOut?: () => number;
+  /**
+   * Asks the server, just before Codex is asked to spend, whether this request is still handed to this PC
+   * (#256): on the server's clock, so a pause before it that the PC's own clocks did not see (a paused VM,
+   * WSL2) is caught; one after its yes, before Codex sends the use on, is not. Anything but a sure yes is a no.
+   */
+  stillHandedOut: (id: string) => Promise<boolean>;
+  /**
+   * Told how long after the request was taken each step ended (#256: sync.log, to see where a slow PC spends
+   * its RESET_FRESH_MS): the count read (`read`), the account and the server checked, right before Codex is
+   * asked or found too late (`checked`), and Codex's answer or its silence (`done`).
+   */
+  step?: (name: 'read' | 'checked' | 'done', sinceTakenMs: number) => void;
 }
+
+/** Reading the count spends nothing: no server to ask. */
+type ReadDeps = Omit<ResetCreditDeps, 'stillHandedOut'>;
 
 /**
  * Time since it was started on the clocks that keep running while the PC sleeps, whichever has run
- * longer: uptime (setting the PC's clock does not move it) and the wall clock. Never Node's monotonic
- * clock, which stops with the lid shut. Each is read only against itself, so a PC clock that is off does not matter.
+ * longer: uptime (setting the PC's clock does not move it) and the wall clock. Not Node's monotonic clock:
+ * whether it counts a sleep differs by platform (macOS counts it from libuv 1.49, others need not). Each is
+ * read only against itself, so a PC clock that is off does not matter. A VM paused with both stopped is
+ * not seen here: the server is asked right before the use (`stillHandedOut`).
  */
 export function sleepStopwatch(uptime: () => number = os.uptime, wall: () => number = Date.now): () => number {
   const [up, at] = [uptime(), wall()];
@@ -242,7 +259,7 @@ const loginWho = (login: Login): CodexWho => {
   return { accountKey: accountKeyFor('chatgpt', login.accountId), ...(userKey ? { userKey } : {}) };
 };
 
-function readLogin(deps: ResetCreditDeps): Login | null {
+function readLogin(deps: ReadDeps): Login | null {
   try {
     const tokens = (JSON.parse(fs.readFileSync(path.join(codexHome(deps.homeDir, deps.env), 'auth.json'), 'utf8')) as { tokens?: { access_token?: unknown; account_id?: unknown } }).tokens;
     return typeof tokens?.access_token === 'string' && tokens.access_token && typeof tokens.account_id === 'string' && tokens.account_id
@@ -274,7 +291,7 @@ const WHAM_OUTCOMES: Record<string, ResetOutcome> = { reset: 'reset', nothing_to
 
 // ---------------------------------------------------------------- the two roads
 
-async function readOn(road: ResetRoad, deps: ResetCreditDeps): Promise<CodexCredits | null> {
+async function readOn(road: ResetRoad, deps: ReadDeps): Promise<CodexCredits | null> {
   if (road === 'app_server') {
     const run = deps.runAppServer ?? defaultRunAppServer(deps);
     return run(async (call) => {
@@ -301,7 +318,7 @@ async function readOn(road: ResetRoad, deps: ResetCreditDeps): Promise<CodexCred
  * server that does not know reset credits at all (no count, no account) is not the road a use goes on:
  * the count and the use both come from the other road.
  */
-async function read(deps: ResetCreditDeps): Promise<{ road: ResetRoad; credits: CodexCredits | null }> {
+async function read(deps: ReadDeps): Promise<{ road: ResetRoad; credits: CodexCredits | null }> {
   let road: ResetRoad = 'app_server';
   let own: CodexCredits | null = null;
   try {
@@ -318,22 +335,33 @@ async function read(deps: ResetCreditDeps): Promise<{ road: ResetRoad; credits: 
 
 /**
  * Codex was not asked: someone else is signed in (`mismatch`), this app server cannot spend one
- * (`unsupported`), or the request was handed out longer ago than RESET_FRESH_MS (`stale`: the PC slept).
+ * (`unsupported`), the server no longer hands the request to this PC (`gone`: closed while the PC was
+ * paused, or the PC was removed), or it was handed out longer ago than RESET_FRESH_MS (`stale`: the PC slept).
  */
-type NotAsked = { notAsked: 'mismatch' | 'unsupported' | 'stale' };
+type NotAsked = { notAsked: 'mismatch' | 'unsupported' | 'gone' | 'stale' };
+
+/** Past RESET_FRESH_MS since the request was taken: too late to ask Codex. The time goes to sync.log either way. */
+function late(since: () => number, deps: ResetCreditDeps): boolean {
+  const waited = since();
+  deps.step?.('checked', Math.round(waited));
+  return waited >= RESET_FRESH_MS;
+}
 
 /**
  * Spends one with `key`, but only after checking, in the same app server session (or with the same
  * login), that the one signed in is `want`: a login changed since the count was read never pays. And
- * only while the request is fresh (`since`, checked last): one held through a sleep may have been closed
- * on the server and another taken for the account. Throws when Codex was asked and did not say.
+ * only while the server still hands it to this PC (asked just before: after its yes the server takes no new
+ * one for the account for RESET_SETTLE_MS) and while it is fresh (`since`, checked last, so the use also
+ * starts within RESET_FRESH_MS of that yes): one held through a sleep or a paused VM may have been closed
+ * and another taken for the account. Throws when Codex was asked and did not say.
  */
 async function consumeOn(road: ResetRoad, key: string, want: { accountKey: string; userKey?: string | null }, deps: ResetCreditDeps, since: () => number): Promise<{ outcome: ResetOutcome } | NotAsked> {
   if (road === 'app_server') {
     const run = deps.runAppServer ?? defaultRunAppServer(deps);
     return run(async (call) => {
       if (!sameWho(await appServerWho(call), want)) return { notAsked: 'mismatch' as const };
-      if (since() >= RESET_FRESH_MS) return { notAsked: 'stale' as const };
+      if (!(await deps.stillHandedOut(key).catch(() => false))) return { notAsked: 'gone' as const };
+      if (late(since, deps)) return { notAsked: 'stale' as const };
       let res: { outcome?: unknown } | null;
       try {
         res = (await call('account/rateLimitResetCredit/consume', { idempotencyKey: key })) as { outcome?: unknown } | null;
@@ -348,7 +376,8 @@ async function consumeOn(road: ResetRoad, key: string, want: { accountKey: strin
   }
   const login = readLogin(deps);
   if (!login || !sameWho(loginWho(login), want)) return { notAsked: 'mismatch' };
-  if (since() >= RESET_FRESH_MS) return { notAsked: 'stale' };
+  if (!(await deps.stillHandedOut(key).catch(() => false))) return { notAsked: 'gone' };
+  if (late(since, deps)) return { notAsked: 'stale' };
   const res = await (deps.fetchImpl ?? fetch)(`${WHAM}/consume`, {
     method: 'POST',
     headers: { ...whamHeaders(login), 'content-type': 'application/json' },
@@ -362,7 +391,7 @@ async function consumeOn(road: ResetRoad, key: string, want: { accountKey: strin
 }
 
 /** This PC's Codex account's reset credits, or why not (never a 0 standing in for "could not read"). */
-export async function readCodexResetCredits(deps: ResetCreditDeps): Promise<ResetCreditReport | { reason: string }> {
+export async function readCodexResetCredits(deps: ReadDeps): Promise<ResetCreditReport | { reason: string }> {
   try {
     const { credits } = await read(deps);
     if (!credits) return { reason: 'no_account' };
@@ -442,6 +471,13 @@ export interface ResetResult {
    * again with the same key until Codex says.
    */
   unknown?: true;
+  /**
+   * A first try too slow to reach Codex within RESET_FRESH_MS (#256: a slow app server): nothing was asked
+   * and nothing is settled. Not an answer for the screen either: the server hands it out again, and while
+   * a first try may still start (`mayStart`) it starts over from the count; after that it ends as `failed`.
+   * One already taken RESET_ANSWER_MS ago, which no hand-out could start again, ends as `failed` at once instead.
+   */
+  again?: true;
 }
 
 /**
@@ -450,12 +486,15 @@ export interface ResetResult {
  * - An id it started but has no answer for (a crash, a lost reply) is asked again on the same road
  *   with the same key: Codex keeps one use per key.
  * - A new id is checked first: the PC must be signed in to that same account and the count read there.
+ *   One that could not reach Codex in time asked nothing, and starts over when handed out again (`again`)
+ *   while a first try may still start; taken longer ago than that, it ends as `failed`.
  * After a reset the count is read again until it moves, and goes back with the outcome.
  */
 export async function useCodexResetCredit(request: ResetRequest, deps: ResetCreditDeps): Promise<ResetResult> {
   const now = deps.nowMs ?? Date.now;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const since = deps.sinceHandedOut ?? sleepStopwatch();
+  const mark = (name: 'read' | 'done') => deps.step?.(name, Math.round(since()));
   const known = readLedger(deps.homeDir).find((a) => a.id === request.id);
   if (known?.outcome) return { outcome: known.outcome };
   // Every answer is kept, so one the server never got is sent again after a restart (owedResetAttempts).
@@ -476,6 +515,7 @@ export async function useCodexResetCredit(request: ResetRequest, deps: ResetCred
     } catch {
       return settle('failed');
     }
+    mark('read');
     road = current.road;
     before = current.credits;
     // Another account or person signed in on this PC now (or none): nothing is spent on it.
@@ -488,16 +528,25 @@ export async function useCodexResetCredit(request: ResetRequest, deps: ResetCred
   try {
     asked = await consumeOn(road, request.id, want, deps, since);
   } catch {
+    mark('done');
     // Not known whether it was spent: the ledger keeps the attempt open for an ask with the same key.
     return { outcome: 'failed', unknown: true };
   }
   if ('notAsked' in asked) {
-    // A first try asked nothing: nothing was spent (one too late, like one taken late, is not started).
     // A retry's first ask may have spent one on the account it was for; it waits, open, until that
     // account is signed in again, or the server hands it out again, and asks with the same key.
-    if (known) return { outcome: 'failed', unknown: true };
+    if (known?.road) return { outcome: 'failed', unknown: true };
+    // A first try asked nothing: nothing was spent. One too late (a slow app server; a sleep) forgets its
+    // road and starts over from the count if the server hands it out again while a first try may start.
+    // Taken RESET_ANSWER_MS ago or more, no hand-out may start it again: it ends now, so the account is not
+    // held for a day should this PC never ask again (review N2).
+    if (asked.notAsked === 'stale' && since() < RESET_ANSWER_MS) {
+      writeLedger(deps.homeDir, { id: request.id, at: Math.round(now()) });
+      return { outcome: 'failed', again: true };
+    }
     return settle(asked.notAsked === 'mismatch' ? 'account_changed' : 'failed', road);
   }
+  mark('done');
   let outcome = asked.outcome;
   if (outcome === 'no_credit' && request.expiresAt !== null && request.expiresAt <= now()) outcome = 'expired';
   settle(outcome, road);
