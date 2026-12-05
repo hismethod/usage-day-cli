@@ -248,6 +248,8 @@ export const RESET_SUGGEST = {
   blockedShare: 0.2,
   /** A credit about to lapse is said once, this long before (only when Codex says when). */
   expiringWithinMs: 72 * HOUR,
+  /** After the person closes one (or uses a credit), the account suggests nothing for this long: 닫기 looks closed (#310). */
+  quietAfterCloseMs: HOUR,
 } as const;
 
 const WINDOW_MS: Record<string, number> = { session_5h: 5 * HOUR, weekly_7d: 7 * 24 * HOUR, monthly_30d: 30 * 24 * HOUR };
@@ -281,10 +283,14 @@ export type ResetSuggestion =
 /** Which suggestion a cycle is: one per limit per reset, one per lapsing credit. */
 const cycleOf = (key: string, at: number) => `${key}:${Math.round(at / (10 * MINUTE))}`;
 
+/** A lapsing credit's cycle (not a limit's): pushed aside by a limit's suggestion, it is not closed (#310). */
+export const isLapseCycle = (cycle: string) => cycle.startsWith('expiry:');
+
 /**
  * The one suggestion a card may show for an account now, or none. `shownCycle`: the one already on
  * screen (it stays a little longer than it takes to appear). The server shows each cycle once and
- * never again after it is closed, used or no longer due.
+ * never again after it is closed, used or no longer due. `closedCycles`: those, skipped, so a limit's
+ * closed suggestion still lets a lapsing credit be said (#310: each reason once, a lapse included).
  */
 export function resetSuggestion(input: {
   available: number;
@@ -293,6 +299,7 @@ export function resetSuggestion(input: {
   planLabel?: string;
   limits: readonly ResetLimitState[];
   shownCycle: string | null;
+  closedCycles?: readonly string[];
   nowMs: number;
 }): ResetSuggestion | null {
   const { nowMs: now } = input;
@@ -304,6 +311,7 @@ export function resetSuggestion(input: {
     const windowMs = WINDOW_MS[lim.key];
     if (!windowMs || !restoredWindows(input.planLabel).includes(lim.key) || lim.resetsAt === null || lim.resetsAt <= now) continue;
     const cycle = cycleOf(lim.key, lim.resetsAt);
+    if (input.closedCycles?.includes(cycle)) continue;
     let s: ResetSuggestion | null = null;
     let blocked = 0;
     if (lim.usedPercent >= 100) {
@@ -321,8 +329,9 @@ export function resetSuggestion(input: {
   }
   if (best) return best.s;
   const exp = input.expiresAt;
-  if (exp !== null && exp > now && exp - now <= S.expiringWithinMs) return { kind: 'expiring', cycle: cycleOf('expiry', exp), expiresAt: exp };
-  return null;
+  if (exp === null || exp <= now || exp - now > S.expiringWithinMs) return null;
+  const cycle = cycleOf('expiry', exp);
+  return input.closedCycles?.includes(cycle) ? null : { kind: 'expiring', cycle, expiresAt: exp };
 }
 
 /** A confirmation's id: one per 사용하기 press, reused for every retry of that press. */
