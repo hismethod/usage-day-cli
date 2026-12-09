@@ -23,6 +23,7 @@ import {
   type WindowStatus,
 } from './schemas.js';
 import { compareLimits, ID_LIKE, modelLimitName } from './model-limits.js';
+import { runoutAt, type RunoutWindow } from './limit-forecast.js';
 import { isSensitiveDataFree } from './privacy.js';
 import { MAX_MODELS_PER_DAY, MODEL_NAME, OTHER_MODELS, UNKNOWN_MODEL } from './vocabulary.js';
 
@@ -1704,6 +1705,25 @@ export function limitsStopReason(stop: NonNullable<WidgetProviderView['limitsSto
 /** Stable identity of a card: its service plus, when it has one, the account. */
 export function providerViewKey(view: Pick<WidgetProviderView, 'providerGroup' | 'accountKey'>): string {
   return view.accountKey ? `${view.providerGroup}:${view.accountKey}` : view.providerGroup;
+}
+
+/**
+ * A card's two bars, the app's and the web's (#333, #338): the 5 hours then the week, whatever the basis,
+ * so neither needs a switch to be seen. A limit the plan lacks is left out (Claude Max 20x, ChatGPT Pro
+ * and Grok keep one bar); one not started yet has no window, never the other's. Only the 5 hours take
+ * `GET /v1/live-activity/soon`'s runout (#337): the week's forecasts were mostly false alarms.
+ */
+export function cardLimits(
+  view: Pick<WidgetProviderView, 'windows' | 'providerGroup' | 'planLabel' | 'accountKey'>,
+  now: number,
+  soon: readonly RunoutWindow[] = [],
+): Array<{ basis: QuotaBasis; win: EvaluatedUsageWindow | null; runoutAt: number | null }> {
+  return (['session', 'week'] as const).flatMap((basis) => {
+    const reading = readQuota(view, basis);
+    if (reading.kind === 'no_limit') return [];
+    const win = reading.kind === 'window' ? reading.win : null;
+    return [{ basis, win, runoutAt: win && basis === 'session' ? runoutAt(soon, providerViewKey(view), win, now) : null }];
+  });
 }
 
 /**

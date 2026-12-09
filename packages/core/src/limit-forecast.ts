@@ -73,6 +73,34 @@ export function projectedFullAt(basis: ForecastPoint, reading: ForecastReading):
   return at < reading.resetsAt ? at : null;
 }
 
+/** One limit of `GET /v1/live-activity/soon`: running out within 50 minutes at its pace, as the lock-screen card judges. */
+export interface RunoutWindow {
+  /** providerViewKey. */
+  account: string;
+  key: string;
+  fullAt: number;
+}
+
+/**
+ * When a card says a limit runs out (#337, `7:40쯤 소진`): the server's time for this account's window,
+ * told to the ten minutes on whichever side keeps it after now and before the reset. Null when the
+ * server named none, or it is used up, past, not live, or no ten minutes fit: the card keeps its reset.
+ */
+export function runoutAt(
+  soon: readonly RunoutWindow[],
+  account: string,
+  win: { key: string; usedPercent: number; resetsAt: number | null; windowStatus: string },
+  now: number,
+): number | null {
+  const fullAt = soon.find((w) => w.account === account && w.key === win.key)?.fullAt;
+  if (fullAt === undefined || win.windowStatus !== 'active' || win.usedPercent >= 100 || fullAt <= now) return null;
+  if (win.resetsAt !== null && fullAt >= win.resetsAt) return null;
+  const step = LIMIT_FORECAST.roundMs;
+  const near = Math.round(fullAt / step) * step;
+  const other = near > fullAt ? near - step : near + step;
+  return [near, other].find((at) => at > now && (win.resetsAt === null || at < win.resetsAt)) ?? null;
+}
+
 /** The record's forecast: a fresh reading, not yet full, 30–50 minutes ahead, told to the ten minutes. */
 function recordedFullAt(at: number | null, reading: ForecastReading, nowMs: number): number | null {
   const F = LIMIT_FORECAST;

@@ -95,6 +95,12 @@ export function formatSince(at: number, now: number, lang: 'ko' | 'en', withTime
   return lang === 'ko' ? `${d.getMonth() + 1}월\u00a0${d.getDate()}일` : `${EN_MONTHS[d.getMonth()]}\u00a0${d.getDate()}`;
 }
 
+/** A moment's clock alone (`7:40`), for under an hour away where 오전/오후 cannot be misread: a card's runout (#337). */
+export function clockText(at: number): string {
+  const d = new Date(at);
+  return `${d.getHours() % 12 || 12}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
 /**
  * The short forms for a narrow place, longest first, to take the first that fits: under 24 hours
  * the time alone (`오후 3:00`, `오전 12:30` past midnight); further, the date with the time, then the
