@@ -12,6 +12,15 @@ export interface WalkFilesOptions {
   minMtimeMs?: number;
 }
 
+/** Where desktop apps (Electron's appData: Orca, VS Code-family editors) keep their data. */
+export function appDataDir(homeDir: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === 'darwin'
+    ? path.join(homeDir, 'Library', 'Application Support')
+    : platform === 'win32'
+      ? path.join(homeDir, 'AppData', 'Roaming')
+      : path.join(homeDir, '.config');
+}
+
 export async function pathExists(targetPath: string): Promise<boolean> {
   try {
     await fs.promises.access(targetPath, fs.constants.R_OK);

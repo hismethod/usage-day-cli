@@ -9,7 +9,7 @@ import {
   type TokenUsageRecord,
 } from '@ai-usage-widget/core';
 import type { LocalCollectorOptions } from './claude-code.js';
-import { asFiniteNonNegativeInt, parseTimestampMs, pathExists, walkFiles } from './fs-utils.js';
+import { appDataDir, asFiniteNonNegativeInt, parseTimestampMs, pathExists, walkFiles } from './fs-utils.js';
 
 /**
  * Token counts from other coding agents' local logs, filed on the card of the service whose model
@@ -148,12 +148,7 @@ const EDITORS = ['Code', 'Code - Insiders', 'Cursor', 'Windsurf', 'VSCodium'];
 const CLINE_EXTENSIONS = ['saoudrizwan.claude-dev', 'rooveterinaryinc.roo-cline'];
 
 export function clineTaskDirs(homeDir: string, platform: NodeJS.Platform = process.platform): string[] {
-  const base =
-    platform === 'darwin'
-      ? path.join(homeDir, 'Library', 'Application Support')
-      : platform === 'win32'
-        ? path.join(homeDir, 'AppData', 'Roaming')
-        : path.join(homeDir, '.config');
+  const base = appDataDir(homeDir, platform);
   return EDITORS.flatMap((editor) =>
     CLINE_EXTENSIONS.map((ext) => path.join(base, editor, 'User', 'globalStorage', ext, 'tasks')),
   );

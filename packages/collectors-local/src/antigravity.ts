@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   CollectorResultSchema,
@@ -9,6 +10,7 @@ import {
 } from '@ai-usage-widget/core';
 import type { LocalCollectorOptions } from './claude-code.js';
 import {
+  appDataDir,
   asFiniteNonNegativeInt,
   forEachJsonLine,
   parseTimestampMs,
@@ -29,7 +31,26 @@ function tokenLine(obj: Record<string, unknown>): Record<string, unknown> | unde
 }
 
 /**
- * Read-only local collector for Antigravity (`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`).
+ * Orca runs each Antigravity chat as `agy acp --app-data-dir <Orca data>/agy-sessions/<chat>`, so
+ * those conversations never reach ~/.gemini (Orca antigravity-session-store.ts).
+ */
+async function orcaChatBrainDirs(homeDir: string, platform?: NodeJS.Platform): Promise<string[]> {
+  const root = path.join(appDataDir(homeDir, platform), 'orca', 'agy-sessions');
+  const chats = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => []);
+  return chats.filter((c) => c.isDirectory()).map((c) => path.join(root, c.name, 'brain'));
+}
+
+/** Newer agy also splits a transcript into `logs/chunks/transcript/<n>.jsonl`, the same lines. */
+const isTranscript = (name: string, fullPath: string) =>
+  name === 'transcript.jsonl' ||
+  (name.endsWith('.jsonl') &&
+    path.basename(path.dirname(fullPath)) === 'transcript' &&
+    path.basename(path.dirname(path.dirname(fullPath))) === 'chunks');
+
+/**
+ * Read-only local collector for Antigravity (`brain/<id>/.system_generated/logs/transcript.jsonl` under
+ * `~/.gemini/antigravity-cli` and Orca's per-chat folders). A conversation Orca copies or moves between
+ * them, or one in both a transcript and its chunks, counts each step once.
  *
  * Privacy & security guarantee:
  * - Reads ONLY documented local transcript metadata fields (`created_at`, `model`, `input_tokens`,
@@ -38,12 +59,13 @@ function tokenLine(obj: Record<string, unknown>): Record<string, unknown> | unde
  * - Does NOT contact or bypass any local daemon or internal RPC service.
  */
 export async function collectAntigravityLocal(
-  options: LocalCollectorOptions,
+  options: LocalCollectorOptions & { platform?: NodeJS.Platform },
 ): Promise<CollectorResult> {
   const nowMs = options.nowMs ?? Date.now();
   const candidateBrainDirs = [
     path.join(options.homeDir, '.gemini', 'antigravity-cli', 'brain'),
     path.join(options.homeDir, '.gemini', 'antigravity', 'brain'),
+    ...(await orcaChatBrainDirs(options.homeDir, options.platform)),
   ];
 
   const existingDirs: string[] = [];
@@ -71,11 +93,9 @@ export async function collectAntigravityLocal(
   const minMtimeMs = nowMs - LOOKBACK_DAYS_WITH_BUFFER * DAY_MS;
   const transcriptFiles = [];
   for (const dir of existingDirs) {
-    const found = await walkFiles(dir, (name) => name === 'transcript.jsonl', {
-      maxDepth: 5,
-      minMtimeMs,
-    });
-    transcriptFiles.push(...found);
+    const found = await walkFiles(dir, isTranscript, { maxDepth: 5, minMtimeMs });
+    // The conversation id is the folder under `brain/`.
+    transcriptFiles.push(...found.map((f) => ({ ...f, conversation: path.relative(dir, f.fullPath).split(path.sep)[0] })));
   }
 
   if (transcriptFiles.length === 0) {
@@ -96,8 +116,8 @@ export async function collectAntigravityLocal(
   const records: TokenUsageRecord[] = [];
   let latestTimestampMs = 0;
 
+  const seenSteps = new Set<string>();
   for (const file of transcriptFiles) {
-    const seenSteps = new Set<string>();
     await forEachJsonLine(file.fullPath, (obj, lineKey) => {
       const inputTokens = asFiniteNonNegativeInt(obj.input_tokens);
       const outputTokens = asFiniteNonNegativeInt(obj.output_tokens);
@@ -110,8 +130,8 @@ export async function collectAntigravityLocal(
 
       const stepKey =
         typeof obj.step_index === 'number'
-          ? `step:${obj.step_index}`
-          : `line:${lineKey}`;
+          ? `${file.conversation}\nstep:${obj.step_index}`
+          : `${file.fullPath}\nline:${lineKey}`;
       if (seenSteps.has(stepKey)) {
         return;
       }
