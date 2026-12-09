@@ -47,6 +47,42 @@ const isTranscript = (name: string, fullPath: string) =>
     path.basename(path.dirname(fullPath)) === 'transcript' &&
     path.basename(path.dirname(path.dirname(fullPath))) === 'chunks');
 
+/** A counted step as this PC keeps it: time, input, output, cache read, cache creation, model, model guessed. */
+type Step = [number, number, number, number, number, string, 1?];
+const stepsFile = (homeDir: string) => path.join(homeDir, '.ai-usage-widget', 'cache', 'antigravity-steps.json');
+const toStep = (r: TokenUsageRecord): Step => {
+  const step: Step = [r.timestampMs, r.inputTokens, r.outputTokens, r.cacheReadTokens ?? 0, r.cacheCreationTokens ?? 0, r.model ?? 'gemini-4'];
+  if (r.modelGuessed) step.push(1);
+  return step;
+};
+const fromStep = ([timestampMs, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, model, guessed]: Step): TokenUsageRecord =>
+  ({ timestampMs, model, ...(guessed ? { modelGuessed: true } : {}), inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens });
+const isStep = (s: unknown): s is Step =>
+  Array.isArray(s) && s.length >= 6 && s.slice(0, 5).every((n) => Number.isSafeInteger(n) && n >= 0) && typeof s[5] === 'string';
+
+function readSteps(homeDir: string): Record<string, Step> {
+  try {
+    const raw = JSON.parse(fs.readFileSync(stepsFile(homeDir), 'utf8')) as Record<string, unknown>;
+    return Object.fromEntries(Object.entries(raw).filter((entry): entry is [string, Step] => isStep(entry[1])));
+  } catch {
+    return {};
+  }
+}
+
+/** Only when something changed; a home that cannot be written just keeps counting what is on disk. */
+function writeSteps(homeDir: string, steps: Record<string, Step>, before: Record<string, Step>): void {
+  const keys = Object.keys(steps);
+  if (keys.length === Object.keys(before).length && keys.every((k) => JSON.stringify(steps[k]) === JSON.stringify(before[k]))) return;
+  try {
+    const file = stepsFile(homeDir);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(steps), { mode: 0o600 });
+    fs.renameSync(`${file}.tmp`, file);
+  } catch {
+    // shortcut: a step whose file is deleted while this home is unwritable is lost; fine for a read-only home.
+  }
+}
+
 /**
  * Read-only local collector for Antigravity (`brain/<id>/.system_generated/logs/transcript.jsonl` under
  * `~/.gemini/antigravity-cli` and Orca's per-chat folders). A conversation Orca copies or moves between
@@ -113,10 +149,9 @@ export async function collectAntigravityLocal(
     });
   }
 
-  const records: TokenUsageRecord[] = [];
-  let latestTimestampMs = 0;
-
-  const seenSteps = new Set<string>();
+  // One record per step, wherever it is written: Orca's copies of a conversation, its transcript and chunks.
+  const counted = new Map<string, TokenUsageRecord>();
+  const kept = new Set<string>(); // keys that name the step itself, so it can be remembered
   for (const file of transcriptFiles) {
     await forEachJsonLine(file.fullPath, (obj, lineKey) => {
       const inputTokens = asFiniteNonNegativeInt(obj.input_tokens);
@@ -128,27 +163,24 @@ export async function collectAntigravityLocal(
         return;
       }
 
+      const stamp = parseTimestampMs(obj.created_at) ?? parseTimestampMs(obj.timestamp);
+      // A line without a step number is the same step in another file when its time and tokens match.
       const stepKey =
         typeof obj.step_index === 'number'
           ? `${file.conversation}\nstep:${obj.step_index}`
-          : `${file.fullPath}\nline:${lineKey}`;
-      if (seenSteps.has(stepKey)) {
+          : stamp !== null
+            ? `${file.conversation}\nat:${stamp}:${inputTokens}:${outputTokens}:${cacheReadTokens}:${cacheCreationTokens}`
+            : null;
+      const key = stepKey ?? `${file.fullPath}\nline:${lineKey}`;
+      if (counted.has(key)) {
         return;
       }
-      seenSteps.add(stepKey);
-
-      const timestampMs =
-        parseTimestampMs(obj.created_at) ??
-        parseTimestampMs(obj.timestamp) ??
-        Math.round(file.mtimeMs);
-      if (timestampMs > latestTimestampMs) {
-        latestTimestampMs = timestampMs;
-      }
+      if (stepKey) kept.add(stepKey);
 
       const named = typeof obj.model === 'string' && obj.model.length <= 64;
 
-      records.push({
-        timestampMs,
+      counted.set(key, {
+        timestampMs: stamp ?? Math.round(file.mtimeMs),
         // A transcript without a model is priced as Gemini but counted per model as unknown (#252).
         model: named ? (obj.model as string) : 'gemini-4',
         ...(named ? {} : { modelGuessed: true }),
@@ -159,6 +191,21 @@ export async function collectAntigravityLocal(
       });
     }, { keep: tokenLine });
   }
+
+  // Steps whose files are gone (Orca deletes a chat's folder with the chat) stay counted: spent is spent.
+  // A step counted twice before (#323) was one key all along, so that correction still lowers an hour.
+  const remembered = readSteps(options.homeDir);
+  for (const [key, step] of Object.entries(remembered)) {
+    if (!counted.has(key) && step[0] >= minMtimeMs) counted.set(key, fromStep(step));
+  }
+  const keep: Record<string, Step> = {};
+  for (const [key, record] of counted) {
+    if ((kept.has(key) || key in remembered) && record.timestampMs >= minMtimeMs) keep[key] = toStep(record);
+  }
+  writeSteps(options.homeDir, keep, remembered);
+
+  const records = [...counted.values()];
+  const latestTimestampMs = records.reduce((latest, r) => Math.max(latest, r.timestampMs), 0);
 
   if (records.length === 0) {
     return CollectorResultSchema.parse({

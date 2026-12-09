@@ -15,6 +15,7 @@ import {
   type UsageWindow,
 } from '@ai-usage-widget/core';
 import { collectAntigravityLocal } from './antigravity.js';
+import { appDataDir } from './fs-utils.js';
 import { collectClaudeCodeLocal, type LocalCollectorOptions } from './claude-code.js';
 import { collectCodexLocal } from './codex.js';
 import { collectGeminiLocal } from './gemini-local.js';
@@ -248,6 +249,7 @@ export function localLogDirs(homeDir: string, env: Record<string, string | undef
     path.join(codex, 'sessions'),
     path.join(codex, 'archived_sessions'),
     path.join(homeDir, '.gemini'), // Antigravity's brain folders and Gemini CLI's chats
+    path.join(appDataDir(homeDir), 'orca', 'agy-sessions'), // Antigravity chats in Orca (antigravity.ts)
     path.join(env.XDG_DATA_HOME?.trim() || path.join(homeDir, '.local', 'share'), 'opencode', 'storage'),
     ...clineTaskDirs(homeDir),
   ];
