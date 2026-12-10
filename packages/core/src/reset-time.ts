@@ -110,3 +110,44 @@ export function resetAtShort(at: number, now: number, lang: 'ko' | 'en'): string
   const p = resetAtParts(at, now, lang);
   return p.soon ? [p.time] : [formatResetAt(at, now, lang), p.day];
 }
+
+const EN_WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+/**
+ * A stretch of time as a card says it (item 170): `40분`, `2시간 47분`, from 10 hours the hours alone
+ * (`18시간`), where minutes are more than anyone uses; `40m`, `2h 47m`, `18h`. Minutes up: a reset is never said early.
+ */
+export function cardDuration(ms: number, lang: 'ko' | 'en'): string {
+  const m = Math.max(1, Math.ceil(ms / 60_000));
+  const [mu, hu] = lang === 'ko' ? ['분', '시간'] : ['m', 'h'];
+  if (m < 60) return `${m}${mu}`;
+  // Up, never early; a day's last hour stays `23시간` so it never reads `24시간` beside the next minute's `내일`.
+  if (m >= 600) return `${Math.min(23, Math.ceil(m / 60))}${hu}`;
+  return m % 60 === 0 ? `${m / 60}${hu}` : `${Math.floor(m / 60)}${hu} ${m % 60}${mu}`;
+}
+
+/**
+ * When a limit refills on the app's and the web's cards (item 170), as a person counts it rather than a
+ * moment to subtract from now: under a day the time left (`2시간 47분 뒤 리셋`), further the day (`내일 리셋`,
+ * `일요일 리셋`, the same weekday a week on `다음 주 일요일 리셋`, a month's `12월 24일 리셋`), with its clock
+ * when `exact`, for a used-up limit where when it can be used again is the question (`일요일 오전 9:00 리셋`).
+ * The cards redraw every 30 seconds, so the time left never goes stale. The widgets, redrawn when the OS
+ * lets them, keep `resetAtParts` (and Swift `Format.resetAt`, Kotlin `resetAt`); the detail sheets keep the moment.
+ */
+export function cardReset(at: number, now: number, lang: 'ko' | 'en', exact = false): string {
+  const p = resetAtParts(at, now, lang);
+  if (p.soon) return lang === 'ko' ? `${cardDuration(at - now, lang)} 뒤 리셋` : `Resets in ${cardDuration(at - now, lang)}`;
+  const d = new Date(at);
+  if (lang === 'ko') {
+    const name = `${KO_WEEKDAYS[d.getDay()]}요일`;
+    const day = p.days === 1 ? '내일' : p.days < 7 ? name : p.days === 7 ? `다음 주 ${name}` : `${d.getMonth() + 1}월 ${d.getDate()}일`;
+    return `${exact ? `${day} ${p.time}` : day} 리셋`;
+  }
+  const name = EN_WEEKDAY_NAMES[d.getDay()]!;
+  const day = p.days === 1 ? 'tomorrow' : p.days < 7 ? name : p.days === 7 ? `${name} next week` : `${EN_MONTHS[d.getMonth()]} ${d.getDate()}`;
+  return `Resets ${exact ? `${day} at ${p.time}` : day}`;
+}
+
+/** How far off a forecast runout is, as the cards say it (#337, item 170): to the ten minutes it is told to, at least 10 (`40분`, `1시간 10분`). */
+export const runoutIn = (at: number, now: number, lang: 'ko' | 'en'): string =>
+  cardDuration(Math.max(10, Math.round((at - now) / 600_000) * 10) * 60_000, lang);
