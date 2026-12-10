@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AgyStatus, UsageWindow } from '@ai-usage-widget/core';
+import { unixToolDirs } from './fs-utils.js';
 import { orcaWindows } from './orca-accounts.js';
 
 /**
@@ -142,12 +143,14 @@ export type AgyUsageResult = { windows: UsageWindow[]; readAt: number } | { stat
 /**
  * Where agy lives: PATH (a LaunchAgent's is short, and a sync started before agy was installed has
  * the old one), then its installer's folder: `%LOCALAPPDATA%\agy\bin` on Windows (install.ps1, as
- * Orca's windowsLocalAppDataBinDirectories), `~/.local/bin` elsewhere.
+ * Orca's windowsLocalAppDataBinDirectories), `~/.local/bin` elsewhere. On macOS also where `codex` is
+ * looked for (Homebrew, npm's global prefix), as a LaunchAgent's PATH has none of them.
  */
 export function agyCandidates(homeDir: string, env: Record<string, string | undefined>, platform: NodeJS.Platform = process.platform): string[] {
   const win = platform === 'win32';
   const installed = win ? [env.LOCALAPPDATA, path.join(homeDir, 'AppData', 'Local')].filter(Boolean).map((dir) => path.join(dir!, 'agy', 'bin')) : [];
-  const dirs = [...(env.PATH ?? env.Path ?? '').split(win ? ';' : ':').filter(Boolean), ...installed, path.join(homeDir, '.local', 'bin')];
+  const local = platform === 'darwin' ? unixToolDirs(homeDir) : [path.join(homeDir, '.local', 'bin')];
+  const dirs = [...(env.PATH ?? env.Path ?? '').split(win ? ';' : ':').filter(Boolean), ...installed, ...local];
   return [...new Set(dirs.map((dir) => path.join(dir, win ? 'agy.exe' : 'agy')))].filter((file) => fs.existsSync(file));
 }
 

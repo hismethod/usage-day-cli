@@ -12,6 +12,13 @@ export interface WalkFilesOptions {
   minMtimeMs?: number;
 }
 
+/**
+ * Where a command-line tool may be on macOS and Linux besides PATH, which is only
+ * /usr/bin:/bin:/usr/sbin:/sbin under launchd: its installer's ~/.local/bin, Homebrew (Apple silicon,
+ * Intel), an npm global prefix. codex looks here on both; agy on macOS only (Linux keeps ~/.local/bin).
+ */
+export const unixToolDirs = (homeDir: string): string[] => [path.join(homeDir, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', path.join(homeDir, '.npm-global', 'bin')];
+
 /** Where desktop apps (Electron's appData: Orca, VS Code-family editors) keep their data. */
 export function appDataDir(homeDir: string, platform: NodeJS.Platform = process.platform): string {
   return platform === 'darwin'

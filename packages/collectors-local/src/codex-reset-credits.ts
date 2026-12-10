@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { accountKeyFor, deriveAccountKey, isSensitiveDataFree, RESET_ANSWER_MS, RESET_CREDIT_GROUP, RESET_FRESH_MS, RESET_REDELIVER_MS, type ResetCreditItem, type ResetCreditReport, type ResetOutcome } from '@ai-usage-widget/core';
+import { unixToolDirs } from './fs-utils.js';
 import { codexHome } from './native-limits.js';
 
 /**
@@ -101,7 +102,7 @@ export function codexCliCandidates(platform: NodeJS.Platform = process.platform,
     const dirs = [...(env.PATH ?? env.Path ?? '').split(';'), env.APPDATA && path.win32.join(env.APPDATA, 'npm')].filter((d): d is string => Boolean(d));
     return dirs.flatMap((dir) => ['codex.exe', 'codex.cmd'].map((name) => path.win32.join(dir, name))).filter((file) => fs.existsSync(file));
   }
-  const dirs = [...(env.PATH ?? '').split(':'), path.join(homeDir, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', path.join(homeDir, '.npm-global', 'bin')];
+  const dirs = [...(env.PATH ?? '').split(':'), ...unixToolDirs(homeDir)];
   return [...new Set(dirs.filter(Boolean).map((dir) => path.join(dir, 'codex')))].filter((file) => fs.existsSync(file));
 }
 
