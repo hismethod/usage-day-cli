@@ -210,6 +210,12 @@ interface ZonedParts {
 }
 
 function getZonedDateParts(epochMs: number, timeZone: string): ZonedParts {
+  // UTC needs no zone rules: the Date's own UTC fields are the same answer without Intl (the board and
+  // the admin list count tokens by UTC day over every hour).
+  if (timeZone === 'UTC') {
+    const d = new Date(epochMs);
+    return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(), hour: d.getUTCHours(), minute: d.getUTCMinutes(), second: d.getUTCSeconds() };
+  }
   const parts = zonedFormat(timeZone).formatToParts(new Date(epochMs));
   const map: Record<string, number> = {};
   for (const part of parts) {
