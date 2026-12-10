@@ -451,12 +451,21 @@ export async function refreshBackgroundJob(homeDir: string, io: CliIo): Promise<
 export async function forgetThisComputer(
   homeDir: string,
   io: CliIo,
-  opts: { background?: boolean } = {},
+  opts: { background?: boolean; why?: 'removed' | 'disconnect' } = {},
 ): Promise<{ removedAgent: boolean }> {
   const platform = io.platform ?? process.platform;
   // Files first: when the background job itself heard token_revoked, removing the job ends it.
   const dir = path.join(homeDir, '.ai-usage-widget');
   const livePid = livePidIn(dir);
+  // Who removed the settings, for when a PC stops sending and nobody knows why (item 172).
+  try {
+    if (fs.existsSync(configFile(homeDir))) {
+      const by = opts.why === 'removed' ? 'removed on the dashboard (token_revoked)' : 'the disconnect command';
+      fs.appendFileSync(path.join(dir, 'sync.log'), `${new Date().toISOString()} cli-config.json deleted: ${by}\n`);
+    }
+  } catch {
+    // No log is no reason to keep the token.
+  }
   for (const file of ['cli-config.json', 'sync-state.json', 'sync-error.json', 'live.pid', 'update.json', 'sync-task.xml', ...['ai-usage.mjs', 'ai-usage.prev.mjs', 'ai-usage.next.mjs'].map((name) => path.join('bin', name))]) {
     fs.rmSync(path.join(dir, file), { force: true });
   }

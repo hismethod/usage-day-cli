@@ -477,6 +477,9 @@ async function collectAndPush(
       // The server keeps the computer's name current for its owner's connect screen.
       const name = deviceName();
       if (name) headers['x-device-name'] = encodeURIComponent(name);
+      // Which CLI and who ran it (item 172): the Windows app sets AI_USAGE_RUN_BY=app for its own sync.
+      headers['x-cli-version'] = String(CLI_VERSION);
+      headers['x-run-by'] = process.env.AI_USAGE_RUN_BY === 'app' ? 'app' : live ? 'job' : 'once';
     }
     const homeDir = parsed.homeDir ?? os.homedir();
     const stateFile = syncStatePath(homeDir);
@@ -520,7 +523,7 @@ async function collectAndPush(
       // Optional JSON response
     }
     if (response.status === 401 && body.error === 'token_revoked') {
-      await forgetThisComputer(homeDir, io);
+      await forgetThisComputer(homeDir, io, { why: 'removed' });
       io.stdout('This computer was removed from your account. Stopped the background sync and deleted its settings.');
       return 'uninstalled';
     }
