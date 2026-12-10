@@ -19,6 +19,7 @@ import { networkReason, networkText, type NetworkReason } from './network.js';
 import { CLI_VERSION, UPDATE_CHECK_MS, confirmUpdate, installedCli, readUpdateState, updateCli } from './update.js';
 import { keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, writeSyncState } from './sync-state.js';
 import { detectLang, paint, type Lang } from './ui.js';
+import { stableDeviceId } from './device-id.js';
 import {
   LOCAL_COLLECTOR_PROVIDERS,
   collectMachine,
@@ -284,6 +285,8 @@ interface ResolvedSettings {
   accountKey?: string;
   accountLabel?: string;
   deviceId?: string;
+  /** Set by hand (flag or cli-config.json), the only id --save-config writes. */
+  pinnedDeviceId?: string;
 }
 
 const TOOL_NAMES: Record<string, string> = {
@@ -603,7 +606,9 @@ function resolveSettings(parsed: ParsedCollectArgs): ResolvedSettings {
       (parsed.accountLabel ? deriveAccountKey(parsed.accountLabel) : undefined) ??
       saved.accountKey ??
       (accountLabel ? deriveAccountKey(accountLabel) : undefined),
-    deviceId: parsed.deviceId ?? saved.deviceId,
+    // A pinned id (the flag, or cli-config.json as the Windows app writes it) first, else this PC's kept one.
+    deviceId: parsed.deviceId ?? saved.deviceId ?? stableDeviceId(parsed.homeDir ?? os.homedir()),
+    pinnedDeviceId: parsed.deviceId ?? saved.deviceId,
   };
 }
 
@@ -686,7 +691,7 @@ export async function runCli(
       ...(settings.token ? { token: settings.token } : {}),
       ...(settings.accountLabel ? { accountLabel: settings.accountLabel } : {}),
       ...(settings.accountKey ? { accountKey: settings.accountKey } : {}),
-      ...(settings.deviceId ? { deviceId: settings.deviceId } : {}),
+      ...(settings.pinnedDeviceId ? { deviceId: settings.pinnedDeviceId } : {}),
     });
     io.stderr(`Saved server, token and account to ${configFile} (mode 0600)`);
   }
@@ -784,4 +789,5 @@ export async function runCli(
 export { forgetThisComputer } from './connect.js';
 export { noteResetSwitch, serveResetRequests, RESET_REQUESTS_EVERY_MS } from './reset-requests.js';
 export { askAgySwitch } from './agy-switch.js';
+export { deviceFilePath, machineHash, stableDeviceId } from './device-id.js';
 export { ALIVE_EVERY_MS, FULL_RESYNC_MS, MODEL_DAYS_EVERY_MS, keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, type PushPlan, type SyncState } from './sync-state.js';
