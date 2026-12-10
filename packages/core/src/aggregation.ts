@@ -169,11 +169,35 @@ export function getSystemTzOffsetMinutes(nowMs = Date.now()): number {
 
 export function isValidTimeZone(timeZone: string): boolean {
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone });
+    zonedFormat(timeZone);
     return true;
   } catch {
     return false;
   }
+}
+
+// Building an Intl.DateTimeFormat costs far more than formatting with one, and day bucketing calls
+// this per record (#340: admin sort by tokens spent most of its CPU here), so keep one per zone.
+const zonedFormats = new Map<string, Intl.DateTimeFormat>();
+
+function zonedFormat(timeZone: string): Intl.DateTimeFormat {
+  let fmt = zonedFormats.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    // Zone names can come from requests; a cap keeps odd spellings from growing the map forever.
+    if (zonedFormats.size >= 500) zonedFormats.clear();
+    zonedFormats.set(timeZone, fmt);
+  }
+  return fmt;
 }
 
 interface ZonedParts {
@@ -186,17 +210,7 @@ interface ZonedParts {
 }
 
 function getZonedDateParts(epochMs: number, timeZone: string): ZonedParts {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  });
-  const parts = fmt.formatToParts(new Date(epochMs));
+  const parts = zonedFormat(timeZone).formatToParts(new Date(epochMs));
   const map: Record<string, number> = {};
   for (const part of parts) {
     if (part.type !== 'literal') {
