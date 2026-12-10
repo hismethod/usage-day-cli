@@ -49,6 +49,15 @@ export function publicWidgetSvgUrl(origin: string, handle: string, theme?: 'ligh
   return theme ? `${base}?theme=${theme}` : base;
 }
 
+/**
+ * usage.day/trust (#348): what a connected computer reads and sends, who sees it, how long it stays,
+ * in pictures. English at the address, Korean at `?lang=ko`, as the search landing pages. Every place a
+ * worry starts (the first numbers, a computer's name, the app's account sign-in) links here.
+ */
+export function trustPath(lang: 'en' | 'ko'): string {
+  return lang === 'ko' ? '/trust?lang=ko' : '/trust';
+}
+
 /** `Usage.day - AI Usage Widget`: the front page's title and the name the stores list. */
 export function brandTitle(lang: 'en' | 'ko'): string {
   return `${BRAND_CONFIG.name} - ${BRAND_CONFIG.tagline[lang]}`;
