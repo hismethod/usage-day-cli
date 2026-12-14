@@ -1,7 +1,7 @@
 import { isSensitiveDataFree } from './privacy.js';
 import type { NumberUnits } from './number-units.js';
 import type { ResetStyle } from './reset-time.js';
-import { cardModelLimits, providerViewKey, readQuota, visibleAccountLabel } from './aggregation.js';
+import { cardLimits, cardModelLimits, providerViewKey, readQuota, visibleAccountLabel } from './aggregation.js';
 import {
   ACCOUNT_LABEL_MAX_LENGTH,
   ALL_ACCOUNTS_KEY,
@@ -68,8 +68,28 @@ export interface WidgetQuotaItem {
    * labelled as the service names them, in the order received, at most 4. `percent` is what is left.
    */
   extra?: WidgetExtraLimit[];
+  /**
+   * The bars the app's card draws, in its order (core `cardLimits`, then `cardModelLimits`): the 5 hours
+   * and the week (month) unless the plan lacks one, then the per-model limits. The same for either basis.
+   * Widgets from build 25 draw these when present and fall back to the fields above; older ones ignore it.
+   */
+  rows?: WidgetLimitRow[];
   /** When this reading was taken (epoch ms); older than `staleThresholdMs` draws grey. */
   updatedAt: number;
+}
+
+/** One bar of an account, as the app's card has it. Time words (resets, 리셋 지남) stay the widget's own. */
+export interface WidgetLimitRow {
+  kind: 'session' | 'week' | 'model';
+  /** The limit as the service labels it, read by the widgets' `barLabel`: `5h`, `7d`, `30d`, `Gemini 7d`, `Fable 7d`. */
+  label: string;
+  /** A model row's name on screen (`Fable`, `Gemini 5h`), drawn in `label`'s place. */
+  name?: string;
+  /** Remaining percent; absent with `unlimited`. A limit not started yet is 100 with no reset. */
+  percent?: number;
+  /** A limit the plan does not have, if the app ever sends one: `제한 없음` and a titanium bar. */
+  unlimited?: true;
+  resetAtIso?: string;
 }
 
 export interface WidgetExtraLimit {
@@ -197,8 +217,27 @@ const MAX_EXTRA = 4;
 /** The per-model limits there is room for (core `cardModelLimits`): the least left, in the order received, by name. */
 export const keptExtras = (view: Pick<WidgetProviderView, 'windows'>, max = MAX_EXTRA) => cardModelLimits(view, max);
 
+/** The card's bars as widget rows: what is left, rounded, and when each resets. */
+function cardRows(view: WidgetProviderView, now: number): WidgetLimitRow[] {
+  const at = (ms: number | null) => (ms !== null ? { resetAtIso: new Date(ms).toISOString() } : {});
+  const limits = cardLimits(view, now).map(({ basis, win }): WidgetLimitRow =>
+    win
+      ? { kind: basis, label: standardLabel(win), percent: Math.round(win.remainingPercent), ...at(win.resetsAt) }
+      : // Not started yet: nothing used and no reset, which the widgets write as 시작 전.
+        { kind: basis, label: basis === 'session' ? '5h' : '7d', percent: 100 },
+  );
+  const models = keptExtras(view).kept.map(({ win, name }): WidgetLimitRow => ({
+    kind: 'model',
+    label: win.label,
+    name,
+    percent: Math.round(win.remainingPercent),
+    ...at(win.resetsAt),
+  }));
+  return [...limits, ...models];
+}
+
 /** One account's item for the chosen basis; the other limit rides along for the bars and the second line. */
-function quotaItem(view: WidgetProviderView, all: readonly WidgetProviderView[], basis: 'session' | 'week'): WidgetQuotaItem {
+function quotaItem(view: WidgetProviderView, all: readonly WidgetProviderView[], basis: 'session' | 'week', now: number): WidgetQuotaItem {
   const reading = readQuota(view, basis);
   const second = readQuota(view, basis === 'session' ? 'week' : 'session');
   const alias = safeAlias(visibleAccountLabel(view, all));
@@ -227,6 +266,7 @@ function quotaItem(view: WidgetProviderView, all: readonly WidgetProviderView[],
     ...(alias ? { alias } : {}),
     ...secondFields,
     ...(extra.length > 0 ? { extra } : {}),
+    rows: cardRows(view, now),
     // The limits' own reading: fresh tokens on the same card must not draw stopped limits as live (#257).
     updatedAt: view.limitsStopped?.since ?? view.updatedAt,
   };
@@ -296,7 +336,7 @@ export function buildWidgetSnapshot(
     staleThresholdMs: summary.staleThresholdMs,
     basis: view.basis,
     numbers: view.numbers,
-    quotaItems: quota.slice(0, MAX_ITEMS).map((p) => quotaItem(p, quota, view.basis)),
+    quotaItems: quota.slice(0, MAX_ITEMS).map((p) => quotaItem(p, quota, view.basis, summary.generatedAt)),
     tokenSummary: {
       todayTokens: total('today'),
       tokens7d: total('7d'),
