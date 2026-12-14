@@ -1612,7 +1612,8 @@ export function cardModelLimits(
 ): { kept: Array<{ win: EvaluatedUsageWindow; name: string }>; more: number } {
   const standard = quotaColumns(view).map((w) => w?.key);
   const extras = view.windows.filter((w) => !standard.includes(w.key));
-  const labels = extras.map((w) => w.label);
+  // Every label of the account, as the app's bars name them: `Gemini 5h` beside a `Gemini 7d` in the week's slot (#282).
+  const labels = view.windows.map((w) => w.label);
   const keep = new Set([...extras].sort((a, b) => a.remainingPercent - b.remainingPercent).slice(0, max).map((w) => w.key));
   const kept = extras.filter((w) => keep.has(w.key)).map((win) => ({ win, name: modelLimitName(win.label, labels) }));
   return { kept, more: extras.length - kept.length };
