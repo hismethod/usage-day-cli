@@ -125,14 +125,14 @@ export function stallWord(card: { group: string; sourceType: SourceType; since: 
 
 // ───────────────────────── the line
 
-export type NewsKind = 'stall' | 'stall_over' | 'reset' | 'plan';
+export type NewsKind = 'stall' | 'stall_over' | 'reset' | 'plan' | 'phone_app';
 
 export interface NewsItem {
   /** The event's own id: an app notifies once per id, and nothing is said twice. */
   id: string;
   /** `quiet`: a weekly reset looked at with nothing to say. Kept so it is not weighed again; never shown. */
   kind: NewsKind | 'quiet';
-  /** The card it is about (LimitCard.key), whole: `claude` is not `claude:work`. */
+  /** The card it is about (LimitCard.key), whole: `claude` is not `claude:work`. Empty, as `group` and `name`, when it is about no card (`phone_app`). */
   key: string;
   /** Which sentence of its kind (newsText). */
   variant: string;
@@ -158,19 +158,21 @@ export interface NewsInput {
   plans: ReadonlyArray<{ key: string; group: string; name: string; verdict: 'short' | 'spare' | 'fits'; saveUsd?: number }>;
   /** Everything said to this person before (news_log). */
   history: readonly NewsItem[];
+  /** Joined before the phone apps were in the stores and never signed in to one: told once that they are out. */
+  phoneApp?: boolean;
 }
 
 export const NEWS_RULES = {
   /** A reset is news for a day; after that it is said by no one. */
   resetFreshMs: DAY,
-  /** A reset or a verdict stays on the line this long. */
+  /** A reset, a verdict or the phone app's line stays on the line this long. */
   shownMs: 2 * DAY,
   /** A stop that ended stays on the line this long, and is said only if the stop was said within `overWithinMs`. */
   overShownMs: DAY,
   overWithinMs: 14 * DAY,
   /** One card's stop is said once a day at most, however often its reads flicker. */
   stallAgainMs: DAY,
-  /** A reset or a verdict once per weekly cycle: resets are 7 days apart and said within a day of each. */
+  /** A reset, a verdict or the phone app's line: one of them per weekly cycle. Resets are 7 days apart and said within a day of each. */
   weeklyGapMs: 6 * DAY,
   /** The same sentence is not said two weeks running. */
   sameTalkMs: 10 * DAY,
@@ -180,9 +182,11 @@ export const NEWS_RULES = {
 const LOGIN_WORDS = new Set(['login_expired', 'not_signed_in', 'not_signed_in_with_chatgpt', 'signed_out']);
 
 const newest = (items: readonly NewsItem[]) => items.reduce<NewsItem | undefined>((best, h) => (!best || h.at > best.at ? h : best), undefined);
-const weeklyOf = (history: readonly NewsItem[]) => newest(history.filter((h) => h.kind === 'reset' || h.kind === 'plan'));
+/** The week's one line that is not about a stop. */
+const weeklyOf = (history: readonly NewsItem[]) => newest(history.filter((h) => h.kind === 'reset' || h.kind === 'plan' || h.kind === 'phone_app'));
+const PHONE_APP_ID = 'phone_app';
 
-/** The resets still to weigh: fresh, not looked at before, and no reset or verdict said in this weekly cycle. */
+/** The resets still to weigh: fresh, not looked at before, and nothing else said in this weekly cycle. */
 export function openResets<T extends { key: string; at: number }>(resets: readonly T[], history: readonly NewsItem[], nowMs: number): T[] {
   const weekly = weeklyOf(history);
   if (weekly && nowMs - weekly.at < NEWS_RULES.weeklyGapMs) return [];
@@ -197,6 +201,7 @@ export function openResets<T extends { key: string; at: number }>(resets: readon
  *     Words that blame someone else come only with an admin's notice (`noticeId`); a PC's own cause
  *     (signed out) is said as it is; anything else names no cause.
  *  2. A reset or a verdict only when new, one of them per weekly cycle, and never the same sentence two weeks running.
+ *  3. That the phone app is out, once a person, in a week with nothing of 2 to say.
  */
 export function pickNews(input: NewsInput): { show: NewsItem | null; record: NewsItem[] } {
   const { nowMs, history } = input;
@@ -228,12 +233,11 @@ export function pickNews(input: NewsInput): { show: NewsItem | null; record: New
   const weekly = weeklyOf(history);
   if (weekly && nowMs - weekly.at < NEWS_RULES.shownMs) return { show: weekly, record: [] };
   const open = openResets(input.resets, history, nowMs);
-  if (open.length === 0) return { show: null, record: [] };
   const lastTalk = weekly && nowMs - weekly.at < NEWS_RULES.sameTalkMs ? `${weekly.kind}:${weekly.variant}` : null;
   const lastVerdict = (key: string) => newest(history.filter((h) => h.kind === 'plan' && h.key === key));
   const candidates: NewsItem[] = [
-    // The verdict first: it comes rarely, and it is about money.
-    ...input.plans
+    // The verdict first: it comes rarely, and it is about money. Weighed only with a reset.
+    ...(open.length > 0 ? input.plans : [])
       .filter((p) => lastVerdict(p.key)?.variant !== p.verdict)
       .map((p) => ({
         id: `plan:${p.key}:${p.verdict}:${Math.floor(nowMs / DAY)}`,
@@ -248,6 +252,10 @@ export function pickNews(input: NewsInput): { show: NewsItem | null; record: New
       })),
     ...open.map((r) => ({ id: `reset:${r.key}:${r.at}`, kind: 'reset' as const, key: r.key, variant: r.percent >= 100 ? 'full' : 'peak', group: r.group, name: r.name, at: nowMs, percent: Math.round(r.percent) })),
   ].filter((c) => `${c.kind}:${c.variant}` !== lastTalk);
+  // It can wait for a week with nothing timely; once said it takes that week's place like the others.
+  if (candidates.length === 0 && input.phoneApp && !said.has(PHONE_APP_ID) && !(weekly && nowMs - weekly.at < NEWS_RULES.weeklyGapMs)) {
+    candidates.push({ id: PHONE_APP_ID, kind: 'phone_app', key: '', variant: 'plain', group: '', name: '', at: nowMs });
+  }
   const pick = candidates[0];
   if (pick) return { show: pick, record: [pick] };
   return { show: null, record: open.map((r) => ({ id: `quiet:${r.key}:${r.at}`, kind: 'quiet' as const, key: r.key, variant: 'same_talk', group: r.group, name: r.name, at: nowMs })) };
@@ -296,6 +304,10 @@ export function newsText(item: NewsItem, lang: 'ko' | 'en', notice?: { short: Re
       const save = item.saveUsd ? (ko ? ` 한 단계 내리면 월 ${usd(item.saveUsd)} 덜 내요.` : ` One plan down saves ${usd(item.saveUsd)}/mo.`) : '';
       return `${head} ${verdict}.${save}`;
     }
+    case 'phone_app':
+      return ko
+        ? '휴대폰 앱이 App Store와 Google Play에 나왔어요. 홈 화면 위젯으로도 한도를 볼 수 있어요.'
+        : 'The phone app is now on the App Store and Google Play. Your limits show in a Home Screen widget, too.';
     default:
       return '';
   }
