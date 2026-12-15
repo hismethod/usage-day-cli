@@ -307,6 +307,17 @@ export interface PlanCheckWords {
   note: string | null;
 }
 
+const VERDICT_TITLES: Record<'short' | 'spare' | 'fits', { final: [string, string]; early: [string, string] }> = {
+  short: { final: ['지금 요금제로는 모자라요', 'Your plan isn’t enough'], early: ['지금 요금제로는 모자라 보여요', 'So far, your plan doesn’t look like enough'] },
+  spare: { final: ['지금 요금제가 넉넉해요', 'Your plan is more than you need'], early: ['지금 요금제가 넉넉해 보여요', 'So far, your plan looks like more than you need'] },
+  fits: { final: ['지금 요금제가 딱 맞아요', 'Your plan is the right fit'], early: ['지금 요금제가 딱 맞아 보여요', 'So far, your plan looks like the right fit'] },
+};
+
+/** The verdict's one sentence, the card's and the news line's (news.ts): `~아 보여요` before four weeks. */
+export function planVerdictTitle(verdict: 'short' | 'spare' | 'fits', provisional: boolean, lang: 'ko' | 'en'): string {
+  return VERDICT_TITLES[verdict][provisional ? 'early' : 'final'][lang === 'ko' ? 0 : 1];
+}
+
 /**
  * The card's words (docs/copy/plan-and-team-ko-en.md, the admin's choices of item 102). Verdicts call
  * the plan `지금 요금제` (`your plan`): plan names stay in the card's head only, since few people know
@@ -347,7 +358,6 @@ export function planCheckWords(c: PlanCheck, lang: 'ko' | 'en'): PlanCheckWords 
   const d = c.downSession;
   const downRow: Array<[string, string]> =
     d && d.hitDays > 0 ? [[ko ? `${below}이었다면 5시간 한도를 다 쓴 날` : `Days over ${below}’s 5-hour limit`, ko ? `${d.of}일 중 ${d.hitDays}일` : `${d.hitDays} of ${d.of}`]] : [];
-  const verdict = (final: [string, string], early: [string, string]) => (c.provisional ? early : final)[ko ? 0 : 1];
   const note = c.provisional ? (ko ? '먼저 본 결과예요. 4주가 차면 확실해져요.' : 'Early estimate. Final after 4 weeks of data.') : null;
   switch (c.verdict) {
     case 'early': {
@@ -372,7 +382,7 @@ export function planCheckWords(c: PlanCheck, lang: 'ko' | 'en'): PlanCheckWords 
       // Short on 5-hour days alone: the days are the reason, said once in the line and not again below.
       const bySession = !byWeeks && (c.signal ? 'sessionDays' in c.signal : c.hitDays !== null);
       return {
-        title: verdict(['지금 요금제로는 모자라요', 'Your plan isn’t enough'], ['지금 요금제로는 모자라 보여요', 'So far, your plan doesn’t look like enough']),
+        title: planVerdictTitle('short', c.provisional, lang),
         sub: byWeeks
           ? ko
             ? `${c.weeksWithData}주 중 ${c.shortWeeks}주, 주간 한도를 거의 다 썼어요`
@@ -395,7 +405,7 @@ export function planCheckWords(c: PlanCheck, lang: 'ko' | 'en'): PlanCheckWords 
     }
     case 'spare':
       return {
-        title: verdict(['지금 요금제가 넉넉해요', 'Your plan is more than you need'], ['지금 요금제가 넉넉해 보여요', 'So far, your plan looks like more than you need']),
+        title: planVerdictTitle('spare', c.provisional, lang),
         sub: peakLine(true),
         price,
         rows: [
@@ -407,7 +417,7 @@ export function planCheckWords(c: PlanCheck, lang: 'ko' | 'en'): PlanCheckWords 
       };
     case 'fits':
       return {
-        title: verdict(['지금 요금제가 딱 맞아요', 'Your plan is the right fit'], ['지금 요금제가 딱 맞아 보여요', 'So far, your plan looks like the right fit']),
+        title: planVerdictTitle('fits', c.provisional, lang),
         sub: peakLine(false),
         price,
         rows: [...hitRow, ...timesRow],

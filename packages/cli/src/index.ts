@@ -9,7 +9,9 @@ import {
   ProviderIdSchema,
   assertNoSensitiveData,
   deriveAccountKey,
+  formatLimitReads,
   isSensitiveDataFree,
+  resolveProviderGroup,
 } from '@ai-usage-widget/core';
 import { deviceName, forgetThisComputer, refreshBackgroundJob, runConnect, runDisconnect, type CommandRunner } from './connect.js';
 import { runLive } from './live.js';
@@ -351,6 +353,21 @@ const COLLECT_TEXT = {
   },
 };
 
+/**
+ * How this round's read of each service's limits went, for the server (`x-limit-reads`, item 202): the
+ * collector's own word when the read failed (`login_expired`, `http_429`), `ok` when the payload
+ * carries that service's limits (the PC's own read or Orca's), nothing when it cannot tell.
+ */
+export function limitReadsOf(bundle: Pick<Awaited<ReturnType<typeof collectMachine>>, 'results' | 'payload'>): string {
+  const words: Record<string, string> = {};
+  for (const [providerId, group] of [['claude_code', 'claude'], ['codex', 'chatgpt']] as const) {
+    const failed = bundle.results.find((r) => r.providerId === providerId && r.reason?.startsWith('limits_'))?.reason;
+    if (failed) words[group] = failed.slice('limits_'.length);
+    else if (bundle.payload.snapshots.some((s) => resolveProviderGroup(s.providerId, s.providerGroup) === group && s.windows.length > 0)) words[group] = 'ok';
+  }
+  return formatLimitReads(words);
+}
+
 /** What was found on this PC, one line per card source: limits used and today's tokens. Numbers only. */
 export function describeCollection(
   bundle: Awaited<ReturnType<typeof collectMachine>>,
@@ -483,6 +500,9 @@ async function collectAndPush(
       // Which CLI and who ran it (item 172): the Windows app sets AI_USAGE_RUN_BY=app for its own sync.
       headers['x-cli-version'] = String(CLI_VERSION);
       headers['x-run-by'] = process.env.AI_USAGE_RUN_BY === 'app' ? 'app' : live ? 'job' : 'once';
+      // Why a limit read failed, in a word (item 202): a server from before it reads no such header.
+      const reads = limitReadsOf(bundle);
+      if (reads) headers['x-limit-reads'] = reads;
     }
     const homeDir = parsed.homeDir ?? os.homedir();
     const stateFile = syncStatePath(homeDir);
