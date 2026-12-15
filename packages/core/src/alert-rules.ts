@@ -249,10 +249,6 @@ export function alertSummary(limits: ReadonlyArray<{ name: string; period: strin
   return cap(line || words.mixed);
 }
 
-/** `A`, `A and B`, `A, B, and C`: an English list (Hermes has no Intl.ListFormat). */
-export const enList = (items: readonly string[]): string =>
-  items.length <= 2 ? items.join(' and ') : `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
-
 /** `5시간은`, `주간은`, `Pro는`: a word with the Korean topic particle (은 after a final consonant). */
 export function koTopic(word: string): string {
   const c = word.charCodeAt(word.length - 1) - 0xac00;

@@ -209,8 +209,12 @@ export function quotaViews(summary: WidgetSummaryResponse): WidgetProviderView[]
  */
 export function servicesWithoutLimits(providers: readonly WidgetProviderView[], lang: 'ko' | 'en'): string {
   const names = [...new Set(providers.filter((p) => p.primaryWindow === null).map((p) => p.displayName))];
-  return lang === 'en' ? new Intl.ListFormat('en', { type: 'conjunction' }).format(names) : names.join(', ');
+  return lang === 'en' ? enList(names) : names.join(', ');
 }
+
+/** `A`, `A and B`, `A, B, and C`: an English list. The app's Hermes has no Intl.ListFormat (#200). */
+export const enList = (items: readonly string[]): string =>
+  items.length <= 2 ? items.join(' and ') : `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
 
 const MAX_EXTRA = 4;
 
