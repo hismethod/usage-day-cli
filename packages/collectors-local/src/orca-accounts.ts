@@ -128,8 +128,8 @@ export function orcaWindows(limits: OrcaRateLimits): UsageWindow[] {
   return windows.slice(0, 20);
 }
 
-// Orca's plan ids → the names Claude shows.
-const PLAN_NAMES: Record<string, string> = { max_20x: 'Max 20x', ultra: 'Ultra', max_5x: 'Max' };
+// Orca's plan ids → the names Claude and ChatGPT show. `prolite` is a ChatGPT Pro tier, named Pro as on the phone.
+const PLAN_NAMES: Record<string, string> = { max_20x: 'Max 20x', ultra: 'Ultra', max_5x: 'Max', prolite: 'Pro' };
 
 function planLabel(planType: unknown): string | undefined {
   if (typeof planType !== 'string' || !/^[a-z0-9_]{1,24}$/.test(planType)) return undefined;

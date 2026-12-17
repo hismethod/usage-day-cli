@@ -335,6 +335,7 @@ const CODEX_PLAN_LABELS: Record<string, string> = {
   free: 'Free',
   plus: 'Plus',
   pro: 'Pro',
+  prolite: 'Pro',
   team: 'Team',
   enterprise: 'Enterprise',
   edu: 'Edu',
