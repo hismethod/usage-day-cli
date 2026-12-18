@@ -12,9 +12,12 @@ import {
 import {
   asFiniteNonNegativeInt,
   forEachJsonLine,
+  inSlice,
   parseTimestampMs,
   pathExists,
   walkFiles,
+  type DiscoveredFile,
+  type MonthSlice,
 } from './fs-utils.js';
 import { claudeConfigs, readClaudeCodeLogin, type NativeLogin } from './native-limits.js';
 
@@ -79,26 +82,52 @@ function usageLine(obj: Record<string, unknown>): Record<string, unknown> | unde
   };
 }
 
-async function readClaudeTokenRecords(
+/** Claude Code's session logs written since `minMtimeMs`; null without a projects folder. */
+export async function claudeLogFiles(options: LocalCollectorOptions, minMtimeMs: number): Promise<DiscoveredFile[] | null> {
+  const dirs = await claudeProjectDirs(options);
+  if (dirs.length === 0) return null;
+  return (await Promise.all(dirs.map((dir) => walkFiles(dir, (name) => name.endsWith('.jsonl'), { maxDepth: 5, minMtimeMs })))).flat();
+}
+
+/** Token records of the logs written in the last 32 days. */
+export async function readClaudeTokenRecords(
   options: LocalCollectorOptions,
   nowMs: number,
 ): Promise<{ records: TokenUsageRecord[]; filesScanned: number; latestTimestampMs: number; reason?: string }> {
-  const dirs = await claudeProjectDirs(options);
-  if (dirs.length === 0) return { records: [], filesScanned: 0, latestTimestampMs: 0, reason: 'claude_code_projects_dir_not_found' };
-
-  const minMtimeMs = nowMs - LOOKBACK_DAYS_WITH_BUFFER * DAY_MS;
-  const recentFiles = (
-    await Promise.all(dirs.map((dir) => walkFiles(dir, (name) => name.endsWith('.jsonl'), { maxDepth: 5, minMtimeMs })))
-  ).flat();
+  const recentFiles = await claudeLogFiles(options, nowMs - LOOKBACK_DAYS_WITH_BUFFER * DAY_MS);
+  if (!recentFiles) return { records: [], filesScanned: 0, latestTimestampMs: 0, reason: 'claude_code_projects_dir_not_found' };
   if (recentFiles.length === 0) {
     return { records: [], filesScanned: 0, latestTimestampMs: 0, reason: 'claude_code_no_recent_session_logs' };
   }
+  const { records, latestTimestampMs } = await readClaudeFiles(recentFiles);
+  return {
+    records,
+    filesScanned: recentFiles.length,
+    latestTimestampMs,
+    ...(records.length === 0 ? { reason: 'claude_code_no_token_usage_records' } : {}),
+  };
+}
 
+/**
+ * The token records of these logs, each message once; with `slice`, only that month's (the history
+ * backfill). A message counts at the time of the chunk that wins (the most output, then the latest):
+ * a log's own chunks are weighed all together, whatever month they fall in, and copies in other logs
+ * an hour either side of the month too, so it counts in exactly one month. A session Claude Code
+ * continues in a new log starts that log with its earlier records copied as they were, times and all,
+ * so those copies fall in the month of the originals and count once with them.
+ * shortcut: a copy of a message in another log at a time more than an hour from the original's, across a month's edge, counts in both months (Claude Code writes none such); read the logs' message ids for all 13 months first if one ever shows up.
+ */
+export async function readClaudeFiles(recentFiles: DiscoveredFile[], slice?: MonthSlice): Promise<{ records: TokenUsageRecord[]; latestTimestampMs: number }> {
   const deduped = new Map<string, DeduplicatedEntry>();
   let latestTimestampMs = 0;
+  const near = slice && { fromMs: slice.fromMs - 3_600_000, toMs: slice.toMs + 3_600_000 };
+  const better = (entry: DeduplicatedEntry, prev: DeduplicatedEntry | undefined) =>
+    !prev || entry.outputTokens > prev.outputTokens || (entry.outputTokens === prev.outputTokens && entry.timestampMs >= prev.timestampMs);
 
   for (let fileIdx = 0; fileIdx < recentFiles.length; fileIdx += 1) {
     const file = recentFiles[fileIdx]!;
+    // A month's read weighs a log's own chunks first (below); a sync, every log's at once.
+    const inFile = slice ? new Map<string, DeduplicatedEntry>() : deduped;
     // Only assistant lines carry `"usage"`; the rest (prompts, tool output) are most of the bytes.
     await forEachJsonLine(file.fullPath, (obj, lineKey) => {
       const message = obj.message as Record<string, unknown> | undefined;
@@ -107,9 +136,8 @@ async function readClaudeTokenRecords(
       if (!usage || typeof usage !== 'object') return;
 
       const timestampMs = parseTimestampMs(obj.timestamp) ?? Math.round(file.mtimeMs);
-      if (timestampMs > latestTimestampMs) {
-        latestTimestampMs = timestampMs;
-      }
+      inSlice(slice, file.fullPath, timestampMs); // notes the log's first record
+      if (timestampMs > latestTimestampMs) latestTimestampMs = timestampMs;
 
       const inputTokens = asFiniteNonNegativeInt(usage.input_tokens);
       const outputTokens = asFiniteNonNegativeInt(usage.output_tokens);
@@ -127,31 +155,20 @@ async function readClaudeTokenRecords(
       const model =
         typeof message.model === 'string' && message.model.length <= 64 ? message.model : undefined;
 
-      const prev = deduped.get(dedupeKey);
-      if (
-        !prev ||
-        outputTokens > prev.outputTokens ||
-        (outputTokens === prev.outputTokens && timestampMs >= prev.timestampMs)
-      ) {
-        deduped.set(dedupeKey, {
-          timestampMs,
-          model,
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheCreationTokens,
-        });
-      }
+      const entry = { timestampMs, model, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens };
+      if (better(entry, inFile.get(dedupeKey))) inFile.set(dedupeKey, entry);
     }, { needle: '"usage"', keep: usageLine });
+
+    if (near) {
+      for (const [key, entry] of inFile) {
+        if (entry.timestampMs < near.fromMs || entry.timestampMs >= near.toMs) continue;
+        if (better(entry, deduped.get(key))) deduped.set(key, entry);
+      }
+    }
   }
 
-  const records: TokenUsageRecord[] = [...deduped.values()];
-  return {
-    records,
-    filesScanned: recentFiles.length,
-    latestTimestampMs,
-    ...(records.length === 0 ? { reason: 'claude_code_no_token_usage_records' } : {}),
-  };
+  const records = [...deduped.values()];
+  return { records: slice ? records.filter((r) => r.timestampMs >= slice.fromMs && r.timestampMs < slice.toMs) : records, latestTimestampMs };
 }
 
 /**

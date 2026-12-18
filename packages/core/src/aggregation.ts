@@ -30,6 +30,8 @@ import { MAX_MODELS_PER_DAY, MODEL_NAME, OTHER_MODELS, UNKNOWN_MODEL } from './v
 export const DEFAULT_STALE_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour per MVP spec
 
 const HOUR_MS = 60 * 60 * 1000;
+/** A record up to a minute ahead of the clock is sent (clock skew); a later one waits for its time (every sync, and the history backfill's Antigravity steps). */
+export const FUTURE_SKEW_MS = 60_000;
 const DAY_MS = 24 * HOUR_MS;
 /** How long a source's `Team Standard`/`Team Premium` outweighs a newer bare `Team` on the card (#258). */
 const TEAM_KIND_FRESH_MS = 7 * DAY_MS;
@@ -372,7 +374,7 @@ export function aggregateTokenRecords(
   }
 
   for (const record of records) {
-    if (!Number.isFinite(record.timestampMs) || record.timestampMs > nowMs + 60_000) {
+    if (!Number.isFinite(record.timestampMs) || record.timestampMs > nowMs + FUTURE_SKEW_MS) {
       continue;
     }
 
@@ -416,6 +418,32 @@ export function aggregateTokenRecords(
   });
 }
 
+/** How far back the one-time history backfill reads: the months days are kept as days (server retention.ts). */
+export const HISTORY_MONTHS = 13;
+
+/**
+ * The UTC date `months` months before `nowMs`, its day of month cut to that month's last (3/31 → 2/28):
+ * never earlier on a later date, so a day the daily cron moved into its month (server dailyCutoff) never
+ * reads as a day again. setUTCMonth ran 2/31 on to 3/3, then back to 3/1 the next day.
+ */
+export function monthsBackDay(nowMs: number, months: number): string {
+  const d = new Date(nowMs);
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth() - months;
+  const last = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m, Math.min(d.getUTCDate(), last))).toISOString().slice(0, 10);
+}
+
+/**
+ * The UTC days the history backfill covers (POST /v1/ingest/history): from `since` (HISTORY_MONTHS months
+ * back, the days kept as days) up to, not including, `before`, the day after the sync's first one. A sync
+ * sends the last 31 days by the hour (aggregateHourlyTokenBuckets), so that first day is only partly there.
+ * Wherever a tool's day has real hours or a day row, the reads leave the history day out (server listHourlyBuckets).
+ */
+export function historyWindow(nowMs: number): { since: string; before: string } {
+  return { since: monthsBackDay(nowMs, HISTORY_MONTHS), before: new Date(nowMs - 30 * DAY_MS).toISOString().slice(0, 10) };
+}
+
 export interface AggregateHourlyBucketsOptions {
   nowMs?: number;
   maxDays?: number;
@@ -447,7 +475,7 @@ export function aggregateHourlyTokenBuckets(
   >();
 
   for (const record of records) {
-    if (!Number.isFinite(record.timestampMs) || record.timestampMs > nowMs + 60_000) {
+    if (!Number.isFinite(record.timestampMs) || record.timestampMs > nowMs + FUTURE_SKEW_MS) {
       continue;
     }
     const hourStartMs = Math.floor(record.timestampMs / HOUR_MS) * HOUR_MS;
@@ -534,7 +562,7 @@ export function aggregateModelDays(records: TokenUsageRecord[], options: { nowMs
   };
   for (const record of records) {
     // The same records the hourly buckets take, so the two always add up alike.
-    if (!Number.isFinite(record.timestampMs) || record.timestampMs > nowMs + 60_000) continue;
+    if (!Number.isFinite(record.timestampMs) || record.timestampMs > nowMs + FUTURE_SKEW_MS) continue;
     const hourStartMs = Math.floor(record.timestampMs / HOUR_MS) * HOUR_MS;
     if (hourStartMs < minCutoff || hourStartMs < 0) continue;
     const input = Math.max(0, Math.round(record.inputTokens));
@@ -823,6 +851,8 @@ export interface StoredHourlyBucketRecord {
   /** Absent for sources that name no account. */
   accountKey?: string;
   bucket: HourlyTokenBucket;
+  /** A day the history backfill sent (history_days, read where no real tokens are): its models were never recorded. */
+  history?: true;
 }
 
 const SOURCE_WINDOW_PRIORITY: Record<SourceType, number> = {

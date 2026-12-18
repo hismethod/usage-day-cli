@@ -18,6 +18,14 @@ if (process.env.MSYSTEM && !/utf-?8/i.test(process.env.LC_ALL || process.env.LC_
       write(typeof chunk === 'string' ? chunk.replace(/[✓✗→·…]/g, (c) => ascii[c]!) : chunk, ...rest)) as typeof stream.write;
   }
 }
+// The history backfill (history.ts) reads up to 13 months of logs once, behind whatever the person is doing.
+if (argv.includes('--history')) {
+  try {
+    os.setPriority(os.constants.priority.PRIORITY_LOW);
+  } catch {
+    // Not allowed here: it runs as it is.
+  }
+}
 // `--log <file>`: the Windows background task runs with no console; what it says is appended here.
 const logAt = argv.indexOf('--log');
 if (logAt >= 0 && argv[logAt + 1]) {

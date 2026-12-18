@@ -253,14 +253,16 @@ export const ResetCreditReportSchema = z
   })
   .strict();
 
+const DeviceIdSchema = z
+  .string()
+  .min(3)
+  .max(64)
+  .regex(/^[a-zA-Z0-9._-]+$/, 'deviceId must be an opaque identifier');
+
 export const IngestPayloadSchema = z
   .object({
     schemaVersion: z.enum(['1.0', '1.1']).default('1.1'),
-    deviceId: z
-      .string()
-      .min(3)
-      .max(64)
-      .regex(/^[a-zA-Z0-9._-]+$/, 'deviceId must be an opaque identifier'),
+    deviceId: DeviceIdSchema,
     sentAt: z.number().int().positive(),
     timezone: TimezoneSchema.optional(),
     tzOffsetMinutes: z.number().int().min(-720).max(840).optional(),
@@ -279,6 +281,59 @@ export const IngestPayloadSchema = z
 
 export type IngestPayload = z.infer<typeof IngestPayloadSchema>;
 export type IngestPayloadInput = z.input<typeof IngestPayloadSchema>;
+
+/** The tools whose days before a PC's sync window it sends once (the history backfill): its own logs. */
+export const HISTORY_PROVIDERS = ['claude_code', 'codex', 'antigravity'] as const;
+
+/** A model's tokens (each count) on one day, at most: a month of them added up stays a safe integer. */
+export const HISTORY_MAX_TOKENS = 1e12;
+/** The largest history request the server reads (POST /v1/ingest/history): three tools' fullest month is about 300 KB. */
+export const HISTORY_MAX_BYTES = 512 * 1024;
+
+/**
+ * One UTC month of a PC's older days (POST /v1/ingest/history): each tool's model days (core
+ * aggregateModelDays), which the server adds up to the day. `done` on the last request: the PC sent everything it has.
+ */
+export const HistoryPayloadSchema = z
+  .object({
+    deviceId: DeviceIdSchema,
+    month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
+    providers: z
+      .array(z.object({ providerId: z.enum(HISTORY_PROVIDERS), modelDays: z.array(ModelDayTokensSchema).max(31 * MAX_MODELS_PER_DAY) }).strict())
+      .max(HISTORY_PROVIDERS.length),
+    done: z.literal(true).optional(),
+    /** With `done`: the tools this run read days of that found no card (each month's answer `waiting`), so it is asked again once one has. */
+    waiting: z.array(z.enum(HISTORY_PROVIDERS)).max(HISTORY_PROVIDERS.length).optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    addSensitiveDataIssues(val, ctx);
+    const issue = (message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+    const tools = new Set<string>();
+    for (const p of val.providers) {
+      if (tools.has(p.providerId)) issue(`Duplicate provider: ${p.providerId}`);
+      tools.add(p.providerId);
+      const seen = new Set<string>();
+      const perDay = new Map<string, number>();
+      for (const m of p.modelDays) {
+        // A real UTC date: 2026-09-99 matches the pattern but is no day, and 2026-02-30 reads as 3/2.
+        const at = Date.parse(`${m.day}T00:00:00Z`);
+        if (!m.day.startsWith(`${val.month}-`) || !Number.isFinite(at) || new Date(at).toISOString().slice(0, 10) !== m.day) {
+          issue(`Day outside ${val.month}: ${m.day}`);
+          continue;
+        }
+        if (seen.has(`${m.day} ${m.model}`)) issue(`Duplicate model day: ${m.day} ${m.model}`);
+        seen.add(`${m.day} ${m.model}`);
+        perDay.set(m.day, (perDay.get(m.day) ?? 0) + 1);
+        if (perDay.get(m.day) === MAX_MODELS_PER_DAY + 1) issue(`More than ${MAX_MODELS_PER_DAY} models on ${m.day}`);
+        const counts = [m.inputTokens, m.outputTokens, m.cacheTokens ?? 0, m.totalTokens];
+        if (counts.some((n) => n > HISTORY_MAX_TOKENS) || (m.estimatedCostUsd ?? 0) > HISTORY_MAX_TOKENS) issue(`Too many tokens on ${m.day}`);
+        else if (m.totalTokens !== m.inputTokens + m.outputTokens + (m.cacheTokens ?? 0)) issue(`Totals do not add up on ${m.day}`);
+      }
+    }
+  });
+
+export type HistoryPayload = z.infer<typeof HistoryPayloadSchema>;
 
 export const PrimaryWindowViewSchema = z
   .object({

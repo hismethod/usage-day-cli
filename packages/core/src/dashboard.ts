@@ -117,7 +117,8 @@ function datesOf(month: string): string[] {
  * Totals are the summary's: stored hours (days and months past them), one key per real account
  * (oneKeyPerLocalLog, poolUnattributedLogs), split into the viewer's local days. Models are kept per
  * UTC day (35 days, then months), so each stored hour takes its UTC day's model mix (its month's,
- * past the hours); what a day's hours hold beyond its model days goes to `model: null`. Models thus
+ * past the hours); what a day's hours hold beyond its model days goes to `model: null`, and so does a
+ * history day (the backfill sends no models), which takes no share of a real month's. Models thus
  * always add up to the totals, and only a local day that straddles two UTC days mixes their models.
  */
 export function buildDashboard(
@@ -142,14 +143,16 @@ export function buildDashboard(
     const day = new Date(b.bucket.hourStartMs).toISOString().slice(0, 10);
     return b.bucket.hourStartMs >= options.hoursFromMs || modelsAt.has(`${sourceOf(b)}\n${day}`) ? day : day.slice(0, 7);
   };
+  // A history day's models were never recorded (null below): only real tokens share a period's models.
+  const real = buckets.filter((b) => !b.history);
   const hoursAt = new Map<string, number>();
-  for (const b of buckets) {
+  for (const b of real) {
     const at = `${sourceOf(b)}\n${periodOf(b)}`;
     hoursAt.set(at, (hoursAt.get(at) ?? 0) + b.bucket.totalTokens);
   }
   // Keyed by the bucket object: the account-key passes below copy records but keep their bucket.
   const mix = new Map<HourlyTokenBucket, Array<[string | null, number]>>();
-  for (const b of buckets) {
+  for (const b of real) {
     const at = `${sourceOf(b)}\n${periodOf(b)}`;
     const models = [...(modelsAt.get(at) ?? [])];
     const hours = hoursAt.get(at) ?? 0;

@@ -13,11 +13,13 @@ import type { LocalCollectorOptions } from './claude-code.js';
 import {
   asFiniteNonNegativeInt,
   forEachJsonLine,
+  inSlice,
   parseTimestampMs,
   pathExists,
   readsZstd,
   walkFiles,
   type DiscoveredFile,
+  type MonthSlice,
 } from './fs-utils.js';
 import { codexHome, readCodexLogin, type NativeLogin } from './native-limits.js';
 
@@ -192,65 +194,31 @@ function codexLine(obj: Record<string, unknown>): Record<string, unknown> | unde
   return undefined;
 }
 
-async function collectCodexLogs(options: LocalCollectorOptions, nowMs: number): Promise<CollectorResult> {
-  const codexRoot = codexHome(options.homeDir, options.env ?? {});
-  const candidateDirs = [
-    path.join(codexRoot, 'sessions'),
-    path.join(codexRoot, 'archived_sessions'),
-  ];
-
-  const existingDirs: string[] = [];
-  for (const dir of candidateDirs) {
-    if (await pathExists(dir)) {
-      existingDirs.push(dir);
-    }
+/** `sessions` and `archived_sessions` under CODEX_HOME, those that exist. */
+async function codexSessionDirs(options: LocalCollectorOptions): Promise<string[]> {
+  const root = codexHome(options.homeDir, options.env ?? {});
+  const dirs: string[] = [];
+  for (const dir of [path.join(root, 'sessions'), path.join(root, 'archived_sessions')]) {
+    if (await pathExists(dir)) dirs.push(dir);
   }
+  return dirs;
+}
 
-  if (existingDirs.length === 0) {
-    return CollectorResultSchema.parse({
-      providerId: 'codex',
-      sourceType: 'cli',
-      status: 'unavailable',
-      reason: 'codex_sessions_dir_not_found',
-      diagnostics: {
-        filesScanned: 0,
-        recordsParsed: 0,
-        metricsAvailable: [],
-        metricsMissing: ['tokens', 'subscription_percent', 'resets_at'],
-      },
-    });
-  }
-
-  const minMtimeMs = nowMs - LOOKBACK_DAYS_WITH_BUFFER * DAY_MS;
+/** Session files written since `minMtimeMs`, one per session, newest first. */
+async function codexSessionFiles(dirs: string[], minMtimeMs: number): Promise<DiscoveredFile[]> {
   const found: DiscoveredFile[] = [];
-  for (const dir of existingDirs) {
-    found.push(...(await walkFiles(dir, isRollout, { maxDepth: 6, minMtimeMs })));
-  }
+  for (const dir of dirs) found.push(...(await walkFiles(dir, isRollout, { maxDepth: 6, minMtimeMs })));
+  return onePerSession(found).sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
 
-  // If no files were modified in the last 32 days, inspect the newest single file for stale rate-limit info.
-  if (found.length === 0) {
-    for (const dir of existingDirs) {
-      const all = await walkFiles(dir, isRollout, { maxDepth: 6 });
-      if (all[0]) found.push(all[0]);
-    }
-  }
-
-  const files = onePerSession(found).sort((a, b) => b.mtimeMs - a.mtimeMs);
-  if (files.length === 0) {
-    return CollectorResultSchema.parse({
-      providerId: 'codex',
-      sourceType: 'cli',
-      status: 'unavailable',
-      reason: 'codex_no_session_logs_found',
-      diagnostics: {
-        filesScanned: 0,
-        recordsParsed: 0,
-        metricsAvailable: [],
-        metricsMissing: ['tokens', 'subscription_percent', 'resets_at'],
-      },
-    });
-  }
-
+/** Token records, and the newest limits, plan and credits, of these session files; with `slice`, one month's records (the history backfill). */
+export async function readCodexFiles(files: DiscoveredFile[], slice?: MonthSlice): Promise<{
+  records: TokenUsageRecord[];
+  latestWindows: UsageWindow[];
+  latestPlanLabel?: string;
+  latestBalance?: BalanceInfo;
+  latestActivityTs: number;
+}> {
   const allTokenRecords: TokenUsageRecord[] = [];
   let latestRateLimitTs = 0;
   let latestWindows: UsageWindow[] = [];
@@ -263,6 +231,8 @@ async function collectCodexLogs(options: LocalCollectorOptions, nowMs: number): 
     const responseRecords = new Map<string, TokenUsageRecord>();
     const fallbackRecords: TokenUsageRecord[] = [];
     let lastCumulativeTotal = -1;
+    // A file with per-response records counts those only, in every month (the totals below are their sum).
+    let byResponse = false;
 
     await forEachJsonLine(file.fullPath, (obj, lineKey) => {
       const ts = parseTimestampMs(obj.timestamp) ?? Math.round(file.mtimeMs);
@@ -281,6 +251,8 @@ async function collectCodexLogs(options: LocalCollectorOptions, nowMs: number): 
         if (!usage) return;
         const rec = normalizeCodexTokenUsage(usage, ts, currentModel);
         if (!rec) return;
+        byResponse = true;
+        inSlice(slice, file.fullPath, ts); // notes the log's first record; the month is picked once the whole log is read
 
         const responseId =
           typeof payload?.response_id === 'string' && payload.response_id.length > 0
@@ -303,7 +275,8 @@ async function collectCodexLogs(options: LocalCollectorOptions, nowMs: number): 
           if (lastUsage && cumulativeTotal > lastCumulativeTotal) {
             const rec = normalizeCodexTokenUsage(lastUsage, ts, currentModel);
             if (rec) {
-              fallbackRecords.push(rec);
+              // The running total counts every turn of the file, whichever month is being read.
+              if (inSlice(slice, file.fullPath, ts)) fallbackRecords.push(rec);
               lastCumulativeTotal = cumulativeTotal;
               if (ts > latestActivityTs) latestActivityTs = ts;
             }
@@ -344,12 +317,64 @@ async function collectCodexLogs(options: LocalCollectorOptions, nowMs: number): 
       }
     }, { keep: codexLine });
 
-    if (responseRecords.size > 0) {
-      allTokenRecords.push(...responseRecords.values());
-    } else if (fallbackRecords.length > 0) {
+    if (byResponse) {
+      // A response counts once, in the month of its last record, whichever month is being read.
+      for (const rec of responseRecords.values()) if (!slice || (rec.timestampMs >= slice.fromMs && rec.timestampMs < slice.toMs)) allTokenRecords.push(rec);
+    } else {
       allTokenRecords.push(...fallbackRecords);
     }
   }
+
+  return { records: allTokenRecords, latestWindows, latestPlanLabel, latestBalance, latestActivityTs };
+}
+
+/** Codex session files written since `sinceMs`, one per session (the history backfill, history.ts). */
+export const codexLogFiles = async (options: LocalCollectorOptions, sinceMs: number): Promise<DiscoveredFile[]> =>
+  codexSessionFiles(await codexSessionDirs(options), sinceMs);
+
+async function collectCodexLogs(options: LocalCollectorOptions, nowMs: number): Promise<CollectorResult> {
+  const existingDirs = await codexSessionDirs(options);
+  if (existingDirs.length === 0) {
+    return CollectorResultSchema.parse({
+      providerId: 'codex',
+      sourceType: 'cli',
+      status: 'unavailable',
+      reason: 'codex_sessions_dir_not_found',
+      diagnostics: {
+        filesScanned: 0,
+        recordsParsed: 0,
+        metricsAvailable: [],
+        metricsMissing: ['tokens', 'subscription_percent', 'resets_at'],
+      },
+    });
+  }
+
+  let files = await codexSessionFiles(existingDirs, nowMs - LOOKBACK_DAYS_WITH_BUFFER * DAY_MS);
+  // If no files were modified in the last 32 days, inspect the newest single file for stale rate-limit info.
+  if (files.length === 0) {
+    const newest: DiscoveredFile[] = [];
+    for (const dir of existingDirs) {
+      const all = await walkFiles(dir, isRollout, { maxDepth: 6 });
+      if (all[0]) newest.push(all[0]);
+    }
+    files = onePerSession(newest).sort((a, b) => b.mtimeMs - a.mtimeMs);
+  }
+  if (files.length === 0) {
+    return CollectorResultSchema.parse({
+      providerId: 'codex',
+      sourceType: 'cli',
+      status: 'unavailable',
+      reason: 'codex_no_session_logs_found',
+      diagnostics: {
+        filesScanned: 0,
+        recordsParsed: 0,
+        metricsAvailable: [],
+        metricsMissing: ['tokens', 'subscription_percent', 'resets_at'],
+      },
+    });
+  }
+
+  const { records: allTokenRecords, latestWindows, latestPlanLabel, latestBalance, latestActivityTs } = await readCodexFiles(files);
 
   if (allTokenRecords.length === 0 && latestWindows.length === 0) {
     return CollectorResultSchema.parse({

@@ -32,11 +32,44 @@ export function appDataDir(homeDir: string, platform: NodeJS.Platform = process.
 /** Whether this Node can read `.zst` logs (zstd came in Node 22.15 and 23.8; the apps carry 24.16). */
 export const readsZstd = typeof zlib.createZstdDecompress === 'function';
 
+/**
+ * The history backfill reads a UTC month at a time (history.ts), so it never holds more than a month of
+ * records: a reader keeps only those in [fromMs, toMs) and notes each file's earliest record, so an
+ * older month opens the file again only when it holds some.
+ */
+export interface MonthSlice {
+  fromMs: number;
+  toMs: number;
+  firstMs: Map<string, number>;
+  /** Antigravity steps a sync may send (antigravity.ts antigravityHeldSteps), then those counted in a newer month: no other copy counts. */
+  steps: Set<string>;
+}
+
+/** Whether a record at `tsMs` of `file` is in the month being read (always, outside the history backfill). */
+export function inSlice(slice: MonthSlice | undefined, file: string, tsMs: number): boolean {
+  if (!slice) return true;
+  if (tsMs < (slice.firstMs.get(file) ?? Infinity)) slice.firstMs.set(file, tsMs);
+  return tsMs >= slice.fromMs && tsMs < slice.toMs;
+}
+
+let failedReads = 0;
+/**
+ * Logs and folders that could not be read, and compressed logs this Node cannot open: the history
+ * backfill tries them again later. Not those removed meanwhile, nor a damaged log, which reads the same.
+ */
+export const readFailures = (): number => failedReads;
+export const failedRead = (err: unknown): void => {
+  const e = err as NodeJS.ErrnoException | null;
+  if (e === null || (e.syscall !== undefined && e.code !== 'ENOENT' && e.code !== 'ENOTDIR')) failedReads += 1;
+};
+
+/** Whether a folder or file is there to read; one that is there but may not be opened counts as a failed read. */
 export async function pathExists(targetPath: string): Promise<boolean> {
   try {
     await fs.promises.access(targetPath, fs.constants.R_OK);
     return true;
-  } catch {
+  } catch (err) {
+    failedRead(err);
     return false;
   }
 }
@@ -54,7 +87,8 @@ export async function walkFiles(
     let entries: fs.Dirent[];
     try {
       entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      failedRead(err);
       return;
     }
 
@@ -73,8 +107,8 @@ export async function walkFiles(
             mtimeMs: stat.mtimeMs,
             size: stat.size,
           });
-        } catch {
-          // Ignore transient/unreadable files
+        } catch (err) {
+          failedRead(err); // transient or unreadable
         }
       }
     }
@@ -154,7 +188,10 @@ export async function forEachJsonLine<T = Record<string, unknown>>(
   options: { needle?: string; keep?: (record: Record<string, unknown>) => T | undefined } = {},
 ): Promise<void> {
   const zst = filePath.endsWith('.zst');
-  if (zst && !readsZstd) return;
+  if (zst && !readsZstd) {
+    failedRead(null);
+    return;
+  }
   const keep = options.keep ?? ((record: Record<string, unknown>) => record as T);
   const pattern = options.needle ? Buffer.from(options.needle) : null;
   const memory = options.keep ? readLogs : null;
@@ -177,8 +214,9 @@ export async function forEachJsonLine<T = Record<string, unknown>>(
   let handle: fs.promises.FileHandle;
   try {
     handle = await fs.promises.open(filePath, 'r');
-  } catch {
-    return; // removed since it was listed
+  } catch (err) {
+    failedRead(err); // removed since it was listed: not a failure
+    return;
   }
   try {
     if (log && log.end > 0 && !zst && !(await endsWithNewline(handle, log.end))) {
@@ -246,6 +284,7 @@ export async function forEachJsonLine<T = Record<string, unknown>>(
       }
     } catch (err) {
       if (!zst) throw err;
+      failedRead(err); // a damaged one (zstd's own error) is no failed read: it reads the same next time
       file.destroy();
       memory?.delete(filePath);
       return;

@@ -15,6 +15,7 @@ import {
 } from '@ai-usage-widget/core';
 import { deviceName, forgetThisComputer, refreshBackgroundJob, runConnect, runDisconnect, type CommandRunner } from './connect.js';
 import { runLive } from './live.js';
+import { historyKey, runHistory, startHistory } from './history.js';
 import { RESET_REQUESTS_EVERY_MS, noteResetSwitch, serveResetRequests } from './reset-requests.js';
 import { askAgySwitch } from './agy-switch.js';
 import { networkReason, networkText, type NetworkReason } from './network.js';
@@ -77,6 +78,8 @@ export interface ParsedCollectArgs {
   noOrca?: boolean;
   /** Send every hourly bucket, not only the ones that changed (`--full`). */
   full?: boolean;
+  /** Send this PC's days before its sync window once (`--history`, which the live sync starts when the server asks). */
+  history?: boolean;
 }
 
 /** What `--save-config` keeps in `~/.ai-usage-widget/cli-config.json` (mode 0600). */
@@ -166,6 +169,8 @@ export function parseCliArgs(argv: string[]): ParsedCollectArgs {
       out.full = true;
     } else if (arg === '--live') {
       out.live = true;
+    } else if (arg === '--history') {
+      out.history = true;
     } else if ((arg === '--server' || arg === '--endpoint') && next) {
       out.endpoint = rest[++i];
     } else if (arg === '--token' && next) {
@@ -224,6 +229,9 @@ export function parseCliArgs(argv: string[]): ParsedCollectArgs {
   if (out.live && (!out.push || out.dryRun)) {
     throw new Error('--live sends as it goes: use it with --push');
   }
+  if (out.history && (!out.push || out.dryRun || out.live || out.watchSeconds)) {
+    throw new Error('--history sends once: use it with --push, without --live or --watch');
+  }
   if (!out.push) {
     out.dryRun = true;
   }
@@ -275,6 +283,8 @@ function formatHelp(): string {
     '  --watch [seconds]        Keep syncing every N seconds (default 60) until Ctrl-C',
     '  --live                   Keep running: new tokens about 30s after a tool writes them, limits',
     '                           every 90s while you work and every 10 min otherwise (with --push)',
+    '  --history                Send the days before the last 31, up to 13 months, once (with --push;',
+    '                           the background sync starts it when the server asks)',
     '  --no-orca                Skip Orca, the optional multi-account source (orca account list)',
     '  --save-config            Remember --server, --token and the account in',
     '                           ~/.ai-usage-widget/cli-config.json (mode 0600)',
@@ -539,7 +549,7 @@ async function collectAndPush(
       return { error: `Cannot reach ${url}: ${networkText(reason, io.lang ?? 'en', new URL(url).host)}`, reason };
     }
 
-    let body: { accepted?: number; error?: string; resetCredit?: boolean } = {};
+    let body: { accepted?: number; error?: string; resetCredit?: boolean; history?: boolean } = {};
     try {
       body = (await response.json()) as typeof body;
     } catch {
@@ -554,6 +564,27 @@ async function collectAndPush(
     if (live) noteResetSwitch(live.memo, response.status, body);
     if (!response.ok) return { error: describePushFailure(response.status, body.error), reason: 'server' };
     pushedThisRun = true;
+    // The server wants this PC's older days (its `history-backfill` switch): a process of its own sends them.
+    if (live && body.history === true) {
+      startHistory({
+        homeDir,
+        key: historyKey(target, bundle.payload.deviceId),
+        nowMs: bundle.collectedAt,
+        command: [
+          process.execPath,
+          process.argv[1] ?? '',
+          'collect',
+          '--push',
+          '--history',
+          '--log',
+          path.join(homeDir, '.ai-usage-widget', 'sync.log'),
+          ...(parsed.homeDir ? ['--home', parsed.homeDir] : []),
+          ...(settings.pinnedDeviceId ? ['--device-id', settings.pinnedDeviceId] : []),
+        ],
+        env: { AI_USAGE_ENDPOINT: settings.server, ...(settings.token ? { AI_USAGE_INGEST_TOKEN: settings.token } : {}) },
+        spawn: io.spawnDetached,
+      });
+    }
     writeSyncState(
       stateFile,
       recordPush(state, bundle.payload, { target, nowMs: bundle.collectedAt, full: plan.full, tokenKeys: kept.tokenKeys, models: plan.models }),
@@ -714,6 +745,18 @@ export async function runCli(
       ...(settings.pinnedDeviceId ? { deviceId: settings.pinnedDeviceId } : {}),
     });
     io.stderr(`Saved server, token and account to ${configFile} (mode 0600)`);
+  }
+
+  if (parsed.history) {
+    return runHistory({
+      homeDir: parsed.homeDir ?? os.homedir(),
+      ingestUrl: buildIngestUrl(settings.server),
+      token: settings.token,
+      deviceId: settings.deviceId!,
+      key: historyKey(syncTarget(settings.server, settings.token), settings.deviceId!),
+      stderr: io.stderr,
+      fetchImpl: io.fetchImpl,
+    });
   }
 
   if (!parsed.watchSeconds && !parsed.live) {

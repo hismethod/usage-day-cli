@@ -235,6 +235,7 @@ export {
   type LocalCollectorOptions,
 };
 export { clineTaskDirs, modelServiceGroup } from './other-tools.js';
+export { readHistory, type HistoryMonth } from './history.js';
 export { forgetLogsNotReadSince, logsChangedSince, readLogsIncrementally } from './fs-utils.js';
 
 /**
