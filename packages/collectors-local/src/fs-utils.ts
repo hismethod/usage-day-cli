@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 export interface DiscoveredFile {
   fullPath: string;
@@ -27,6 +28,9 @@ export function appDataDir(homeDir: string, platform: NodeJS.Platform = process.
       ? path.join(homeDir, 'AppData', 'Roaming')
       : path.join(homeDir, '.config');
 }
+
+/** Whether this Node can read `.zst` logs (zstd came in Node 22.15 and 23.8; the apps carry 24.16). */
+export const readsZstd = typeof zlib.createZstdDecompress === 'function';
 
 export async function pathExists(targetPath: string): Promise<boolean> {
   try {
@@ -140,12 +144,17 @@ async function endsWithNewline(handle: fs.promises.FileHandle, end: number): Pro
  *   gigabytes of prompts and tool output, and the first sync waits on them (3x faster on 3 GB).
  * - `keep`: what of a line the caller needs (undefined skips it). With it, a live sync
  *   (`readLogsIncrementally`) keeps just that in memory and reads only what was appended.
+ * - A `.zst` log (Codex compresses cold sessions) is read through zstd, keyed by offsets in the
+ *   decompressed bytes. Nothing is appended to one: a live sync reads it again only once it changed.
+ *   One that does not decompress (cut short) gives the lines before the damage and is not remembered.
  */
 export async function forEachJsonLine<T = Record<string, unknown>>(
   filePath: string,
   onRecord: (record: T, lineKey: number) => void,
   options: { needle?: string; keep?: (record: Record<string, unknown>) => T | undefined } = {},
 ): Promise<void> {
+  const zst = filePath.endsWith('.zst');
+  if (zst && !readsZstd) return;
   const keep = options.keep ?? ((record: Record<string, unknown>) => record as T);
   const pattern = options.needle ? Buffer.from(options.needle) : null;
   const memory = options.keep ? readLogs : null;
@@ -154,7 +163,8 @@ export async function forEachJsonLine<T = Record<string, unknown>>(
     readAt.set(filePath, Date.now());
     const stat = await fs.promises.stat(filePath).catch(() => null);
     if (!stat) return;
-    if (log && (log.ino !== stat.ino || stat.size < log.end)) log = undefined; // replaced or truncated: start over
+    // Replaced or truncated (or a compressed log that changed at all): start over.
+    if (log && (log.ino !== stat.ino || stat.size < log.end || (zst && stat.size !== log.end))) log = undefined;
     if (log && stat.size === log.end) {
       Object.assign(log, { size: stat.size, mtimeMs: stat.mtimeMs });
       for (const [record, key] of log.lines) onRecord(record as T, key);
@@ -171,7 +181,7 @@ export async function forEachJsonLine<T = Record<string, unknown>>(
     return; // removed since it was listed
   }
   try {
-    if (log && log.end > 0 && !(await endsWithNewline(handle, log.end))) {
+    if (log && log.end > 0 && !zst && !(await endsWithNewline(handle, log.end))) {
       log.end = 0; // rewritten in place, not appended to: start over
       log.lines = [];
     }
@@ -215,20 +225,35 @@ export async function forEachJsonLine<T = Record<string, unknown>>(
     // Only whole lines are scanned; the tail after a chunk's last newline waits for the next chunk.
     let pending: Buffer[] = [];
     let base = log?.end ?? 0;
-    for await (const chunk of handle.createReadStream({ start: base, highWaterMark: 1 << 20, autoClose: false }) as AsyncIterable<Buffer>) {
-      const nl = chunk.lastIndexOf(10);
-      if (nl === -1) {
-        pending.push(chunk);
-        continue;
-      }
-      const head = pending.length > 0 ? Buffer.concat([...pending, chunk.subarray(0, nl)]) : chunk.subarray(0, nl);
-      scan(head, base, true);
-      base += head.length + 1;
-      pending = [chunk.subarray(nl + 1)];
+    const file = handle.createReadStream({ start: base, highWaterMark: 1 << 20, autoClose: false });
+    let source: AsyncIterable<Buffer> = file;
+    if (zst) {
+      const unzip = zlib.createZstdDecompress();
+      file.on('error', (err) => unzip.destroy(err)).pipe(unzip);
+      source = unzip;
     }
-    if (log) log.end = base;
+    try {
+      for await (const chunk of source) {
+        const nl = chunk.lastIndexOf(10);
+        if (nl === -1) {
+          pending.push(chunk);
+          continue;
+        }
+        const head = pending.length > 0 ? Buffer.concat([...pending, chunk.subarray(0, nl)]) : chunk.subarray(0, nl);
+        scan(head, base, true);
+        base += head.length + 1;
+        pending = [chunk.subarray(nl + 1)];
+      }
+    } catch (err) {
+      if (!zst) throw err;
+      file.destroy();
+      memory?.delete(filePath);
+      return;
+    }
+    // A compressed log is whole: its size is what tells a later read whether it changed.
+    if (log) log.end = zst ? log.size : base;
     const rest = Buffer.concat(pending);
-    if (rest.length > 0) scan(rest, base, false);
+    if (rest.length > 0) scan(rest, base, zst);
   } finally {
     await handle.close();
   }

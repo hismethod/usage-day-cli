@@ -15,7 +15,9 @@ import {
   forEachJsonLine,
   parseTimestampMs,
   pathExists,
+  readsZstd,
   walkFiles,
+  type DiscoveredFile,
 } from './fs-utils.js';
 import { codexHome, readCodexLogin, type NativeLogin } from './native-limits.js';
 
@@ -103,7 +105,8 @@ function normalizeCodexTokenUsage(
 }
 
 /**
- * Read-only local collector for Codex CLI (`$CODEX_HOME/sessions/**\/*.jsonl`, default `~/.codex`).
+ * Read-only local collector for Codex CLI (`$CODEX_HOME/sessions/**\/*.jsonl` and `.jsonl.zst`, and
+ * `archived_sessions`; default `~/.codex`).
  *
  * Extracts:
  * - Token usage (`token_usage_record` deduplicated by `response_id`, or fallback `event_msg:token_count`).
@@ -157,6 +160,25 @@ export async function collectCodexLocal(options: LocalCollectorOptions): Promise
   });
 }
 
+/** A session's rollout: `.jsonl`, or `.jsonl.zst` once Codex compressed it (most sessions older than about a week). */
+const isRollout = (name: string) => name.endsWith('.jsonl') || (readsZstd && name.endsWith('.jsonl.zst'));
+
+/**
+ * One file per session. To write to a compressed session again Codex puts its `.jsonl` back before it
+ * deletes the `.zst`, so both can be there for a moment; archiving moves both to archived_sessions under
+ * the same name. Like Codex, the plain file is read first.
+ */
+function onePerSession<F extends Pick<DiscoveredFile, 'fullPath' | 'mtimeMs'>>(files: F[]): F[] {
+  const plain = (f: F) => !f.fullPath.endsWith('.zst');
+  const bySession = new Map<string, F>();
+  for (const f of files) {
+    const id = path.basename(f.fullPath).replace(/\.zst$/, '');
+    const prev = bySession.get(id);
+    if (!prev || (plain(f) && !plain(prev)) || (plain(f) === plain(prev) && f.mtimeMs > prev.mtimeMs)) bySession.set(id, f);
+  }
+  return [...bySession.values()];
+}
+
 /** The three kinds of line read below, with only the fields read (a live sync keeps just these). */
 function codexLine(obj: Record<string, unknown>): Record<string, unknown> | undefined {
   const { type, timestamp } = obj;
@@ -200,29 +222,20 @@ async function collectCodexLogs(options: LocalCollectorOptions, nowMs: number): 
   }
 
   const minMtimeMs = nowMs - LOOKBACK_DAYS_WITH_BUFFER * DAY_MS;
-  const filesByPath = new Map<string, { fullPath: string; mtimeMs: number; size: number }>();
-
+  const found: DiscoveredFile[] = [];
   for (const dir of existingDirs) {
-    const recent = await walkFiles(dir, (name) => name.endsWith('.jsonl'), {
-      maxDepth: 6,
-      minMtimeMs,
-    });
-    for (const f of recent) {
-      filesByPath.set(f.fullPath, f);
-    }
+    found.push(...(await walkFiles(dir, isRollout, { maxDepth: 6, minMtimeMs })));
   }
 
   // If no files were modified in the last 32 days, inspect the newest single file for stale rate-limit info.
-  if (filesByPath.size === 0) {
+  if (found.length === 0) {
     for (const dir of existingDirs) {
-      const all = await walkFiles(dir, (name) => name.endsWith('.jsonl'), { maxDepth: 6 });
-      if (all[0]) {
-        filesByPath.set(all[0].fullPath, all[0]);
-      }
+      const all = await walkFiles(dir, isRollout, { maxDepth: 6 });
+      if (all[0]) found.push(all[0]);
     }
   }
 
-  const files = [...filesByPath.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const files = onePerSession(found).sort((a, b) => b.mtimeMs - a.mtimeMs);
   if (files.length === 0) {
     return CollectorResultSchema.parse({
       providerId: 'codex',
