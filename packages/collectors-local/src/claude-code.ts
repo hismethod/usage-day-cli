@@ -196,11 +196,14 @@ export async function collectClaudeCodeLocal(
   const windows = login.limits?.windows ?? [];
 
   if (records.length === 0 && windows.length === 0) {
+    // A failed read still belongs in x-limit-reads without a token snapshot. No login and no
+    // logs may just mean Claude was never installed. Keep that local, along with unknown reasons.
+    const failure = options.liveLimits && login.reason && /^(login_expired|network|http_\d{3}|no_windows_in_response)$/.test(login.reason);
     return CollectorResultSchema.parse({
       providerId: 'claude_code',
       sourceType: 'cli',
       status: 'unavailable',
-      reason: logs.reason,
+      reason: failure ? `limits_${login.reason}` : logs.reason,
       diagnostics: {
         filesScanned: logs.filesScanned,
         recordsParsed: 0,

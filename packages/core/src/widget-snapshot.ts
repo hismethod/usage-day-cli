@@ -112,6 +112,9 @@ export interface WidgetTokenProvider {
   tokens30d: number;
 }
 
+/** Desktop buttons for token accounts without a quota card. No extra totals or percentages. */
+export type WidgetPanelLink = Pick<WidgetTokenProvider, 'key' | 'brand' | 'name' | 'alias'>;
+
 export interface WidgetTokenSummary {
   todayTokens: number;
   tokens7d: number;
@@ -140,6 +143,8 @@ export interface WidgetSnapshotPayload {
   numbers: 'left' | 'used';
   quotaItems: WidgetQuotaItem[];
   tokenSummary: WidgetTokenSummary;
+  /** Requested by a scrollable desktop panel along with uncapped quotaItems. Absent on older servers. */
+  panelLinks?: WidgetPanelLink[];
   /** Android background opacity. Absent: 100 (solid). iOS leaves the background to the system. */
   bgOpacity?: WidgetBgOpacity;
   /** The large quota widget's style. Absent: `bars` (two bars per account). */
@@ -182,7 +187,7 @@ export function safeAlias(label: string | undefined): string | undefined {
   return isSensitiveDataFree(alias) ? alias : undefined;
 }
 
-const MAX_ITEMS = 8;
+export const WIDGET_MAX_ITEMS = 8;
 
 export function periodTokens(view: Pick<WidgetProviderView, 'tokens'>, period: TokenUsagePeriod): number {
   return view.tokens?.find((t) => t.period === period)?.totalTokens ?? 0;
@@ -289,8 +294,24 @@ function quotaItem(view: WidgetProviderView, all: readonly WidgetProviderView[],
 /** The 보기 setting the snapshot follows, and the Android widget look. */
 export interface WidgetSnapshotOptions {
   allAccountsLabel?: string;
+  panelAccounts?: boolean;
   view?: { basis: 'session' | 'week'; numbers: 'left' | 'used'; resets?: ResetStyle; units?: NumberUnits };
   widget?: { bgOpacity: 100 | WidgetBgOpacity; largeStyle: 'bars' | 'list' };
+}
+
+function tokenIdentity(view: WidgetProviderView, shown: WidgetProviderView[], allAccountsLabel?: string) {
+  const label = view.accountKey === ALL_ACCOUNTS_KEY ? allAccountsLabel : view.accountLabel;
+  const alias = shown.some((p) => p !== view && p.providerGroup === view.providerGroup) ? safeAlias(label) : undefined;
+  return { key: providerViewKey(view), brand: view.providerGroup, name: view.displayName, ...(alias ? { alias } : {}) };
+}
+
+/** The desktop panel scrolls, so keep accounts past either widget's cutoff. Only skip a shared
+ * log when a visible quota sheet actually shows it, as determined before narrowing either list. */
+function panelLinkViews(providers: WidgetProviderView[], quota: WidgetProviderView[]) {
+  const pooled = new Set(quota.map((p) => pooledTokensView(p, providers)));
+  return providers
+    .filter((p) => p.primaryWindow === null && !pooled.has(p) && p.tokens?.some((t) => t.totalTokens > 0))
+    .sort((a, b) => periodTokens(b, 'today') - periodTokens(a, 'today'));
 }
 
 /**
@@ -308,28 +329,20 @@ export function buildWidgetSnapshot(
   const withTokens = summary.providers.filter((p) => periodTokens(p, '30d') > 0);
 
   const all: WidgetTokenProvider[] = withTokens
-    .map((view) => {
-      const sameBrand = withTokens.filter((v) => v.providerGroup === view.providerGroup).length > 1;
-      const alias =
-        view.accountKey === ALL_ACCOUNTS_KEY
-          ? sameBrand
-            ? options.allAccountsLabel
-            : undefined
-          : safeAlias(visibleAccountLabel(view, withTokens));
-      return {
-        key: providerViewKey(view),
-        brand: view.providerGroup,
-        name: view.displayName,
-        ...(alias ? { alias } : {}),
-        todayTokens: periodTokens(view, 'today'),
-        tokens7d: periodTokens(view, '7d'),
-        tokens30d: periodTokens(view, '30d'),
-      };
-    })
+    .map((view) => ({
+      ...tokenIdentity(view, withTokens, options.allAccountsLabel),
+      todayTokens: periodTokens(view, 'today'),
+      tokens7d: periodTokens(view, '7d'),
+      tokens30d: periodTokens(view, '30d'),
+    }))
     .sort((a, b) => b.todayTokens - a.todayTokens);
   // The top of every period, so a widget set to 7일 or 30일 lists its own busiest accounts too.
-  const keep = new Set(TOKEN_PERIODS.flatMap((period) => periodProviders({ providers: all }, period).slice(0, MAX_ITEMS).map((p) => p.key)));
+  const keep = new Set(TOKEN_PERIODS.flatMap((period) => periodProviders({ providers: all }, period).slice(0, WIDGET_MAX_ITEMS).map((p) => p.key)));
   const providers = all.filter((p) => keep.has(p.key));
+
+  const links = options.panelAccounts ? panelLinkViews(summary.providers, quota) : undefined;
+  const cards = links ? quota : quota.slice(0, WIDGET_MAX_ITEMS);
+  const named = links ? [...quota, ...links] : quota;
 
   const total = (period: TokenUsagePeriod) =>
     summary.totals.tokensByPeriod.find((t) => t.period === period)?.totalTokens ?? 0;
@@ -340,7 +353,8 @@ export function buildWidgetSnapshot(
     staleThresholdMs: summary.staleThresholdMs,
     basis: view.basis,
     numbers: view.numbers,
-    quotaItems: quota.slice(0, MAX_ITEMS).map((p) => quotaItem(p, quota, view.basis, summary.generatedAt)),
+    quotaItems: cards.map((p) => quotaItem(p, named, view.basis, summary.generatedAt)),
+    ...(links ? { panelLinks: links.map((p) => tokenIdentity(p, named, options.allAccountsLabel)) } : {}),
     tokenSummary: {
       todayTokens: total('today'),
       tokens7d: total('7d'),
