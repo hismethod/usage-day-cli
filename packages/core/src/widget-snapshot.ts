@@ -1,4 +1,5 @@
 import { isSensitiveDataFree } from './privacy.js';
+import type { Diary } from './diary.js';
 import type { NumberUnits } from './number-units.js';
 import type { ResetStyle } from './reset-time.js';
 import { cardLimits, cardModelLimits, providerViewKey, readQuota, visibleAccountLabel } from './aggregation.js';
@@ -134,6 +135,8 @@ export interface WidgetTokenSummary {
   providers: WidgetTokenProvider[];
   /** When the newest of these token counts was read (epoch ms): the token widgets' 기준 시각. Older snapshots leave it out. */
   updatedAt?: number;
+  /** What the 'Today in Words' widget tells of today (diary.ts). Only when asked; absent when no device sends tokens. */
+  diary?: Diary;
 }
 
 export interface WidgetSnapshotPayload {
@@ -379,6 +382,7 @@ export function buildWidgetSnapshot(
       providers,
       // The newest token reading: the token widgets' 기준 시각.
       ...(withTokens.length > 0 ? { updatedAt: Math.max(...withTokens.map((p) => p.updatedAt)) } : {}),
+      ...(summary.diary ? { diary: summary.diary } : {}),
     },
     // Defaults stay absent, so older widgets and new ones read the same thing.
     ...(widget.bgOpacity !== 100 ? { bgOpacity: widget.bgOpacity } : {}),

@@ -495,6 +495,10 @@ export const WidgetSummaryResponseSchema = z
     dailyHistory: z.array(DailyHistoryPointSchema).max(371),
     // Only when the phone requests the compact widget history alongside its usual summary.
     history26w: z.array(z.number().int().nonnegative()).length(182).optional(),
+    // Only when the phone asks for its own (`diary=1`, diary.ts). Not strict: a key it gains later is dropped here.
+    diary: z
+      .object({ at: z.number().int().positive(), offset: z.number().int(), id: z.string().regex(/^[EZ]\d{1,2}$/).optional(), n: z.number().int().nonnegative().optional() })
+      .optional(),
   })
   .strict()
   .superRefine(addSensitiveDataIssues);

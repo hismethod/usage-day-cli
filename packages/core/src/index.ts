@@ -25,3 +25,4 @@ export * from './heard.js';
 export * from './feedback.js';
 export * from './news.js';
 export * from './usage-band.js';
+export * from './diary.js';

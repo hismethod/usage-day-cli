@@ -23,6 +23,7 @@ import {
   type WindowStatus,
 } from './schemas.js';
 import { compareLimits, ID_LIKE, modelLimitName } from './model-limits.js';
+import { pickDiary } from './diary.js';
 import { runoutAt, type RunoutWindow } from './limit-forecast.js';
 import { isSensitiveDataFree } from './privacy.js';
 import { MAX_MODELS_PER_DAY, MODEL_NAME, OTHER_MODELS, UNKNOWN_MODEL } from './vocabulary.js';
@@ -1085,6 +1086,8 @@ export interface BuildMergedSummaryOptions extends TimezoneOptions {
   costByGroup?: boolean;
   /** Adds `limitsStopped` to a card whose limits stopped coming (#257; only clients that know the key ask). */
   limitsStopped?: boolean;
+  /** Adds `diary`, the scene the phone's 'Today in Words' widget tells (diary.ts; its owner's phone alone asks). */
+  diary?: boolean;
 }
 
 /** Every stored hour counted once: a PC's own logs add up across devices; an account-wide source (an API key) counts its biggest reading per hour. */
@@ -1214,7 +1217,7 @@ export function buildMergedWidgetSummary(
   const hourlyBuckets = options.hourlyBuckets ? oneKey.buckets : undefined;
   // When each device last sent anything (the server's receipt; a PC log's own time is its last use).
   const deviceSeenAt = new Map<string, number>();
-  for (const r of options.limitsStopped ? records : []) {
+  for (const r of options.limitsStopped || options.diary ? records : []) {
     deviceSeenAt.set(r.deviceId, Math.max(deviceSeenAt.get(r.deviceId) ?? 0, r.ingestedAt ?? r.snapshot.updatedAt));
   }
 
@@ -1597,6 +1600,20 @@ export function buildMergedWidgetSummary(
     costByGroup: options.costByGroup,
   });
 
+  // How far the token counts reach: the last word from a device that sends them.
+  const zone = options.timezone && isValidTimeZone(options.timezone) ? options.timezone : undefined;
+  const tokensSeenAt = options.diary
+    ? Math.max(0, ...records.filter((r) => r.snapshot.tokens?.length).map((r) => deviceSeenAt.get(r.deviceId)!))
+    : 0;
+  const diary = tokensSeenAt
+    ? pickDiary(countedOnce(filteredBuckets), {
+        at: Math.min(nowMs, tokensSeenAt),
+        todayStartMs: tzCtx.todayStartMs,
+        todayTokens: globalPeriodAcc.get('today')!.totalTokens,
+        offsetAt: (ms) => (zone ? getTimezoneOffsetMinutesAt(ms, zone) : tzCtx.tzOffsetMinutes),
+      })
+    : undefined;
+
   return {
     schemaVersion: '1.1',
     generatedAt: Math.round(nowMs),
@@ -1614,6 +1631,7 @@ export function buildMergedWidgetSummary(
     },
     providers,
     dailyHistory,
+    ...(diary ? { diary } : {}),
   };
 }
 
