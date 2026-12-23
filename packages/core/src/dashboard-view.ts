@@ -6,17 +6,39 @@ import { OTHER_MODELS, UNKNOWN_MODEL } from './vocabulary.js';
 
 const DAY_MS = 86_400_000;
 
+export interface DashboardSegment {
+  model: string;
+  totalTokens: number;
+  /** Index in the period palette, even when earlier models are absent from this bar. */
+  index: number;
+}
+
+/** The same opaque greys on web and native. Spread the first three like the landing,
+ * leaving room for a fourth, a fifth (or other), and unknown. */
+export function dashboardModelColor(index: number, count: number, dark: boolean): string {
+  const shades = dark
+    ? ['#f5f5f7', '#c4c4c8', '#96969b', '#727277', '#56565b', '#424247']
+    : ['#1d1d1f', '#525257', '#7d7d80', '#a2a2a7', '#c4c4c8', '#dedee2'];
+  const last = count > 5 ? 5 : count > 2 ? 4 : 2;
+  return shades[Math.round(index * last / Math.max(1, count - 1))]!;
+}
+
 export interface DashboardBar {
   key: string;
   /** null: before recording began (or after today), an empty slot; 0 a day recorded with nothing. */
   tokens: number | null;
   top: DashboardPoint['topModels'];
+  segments: DashboardSegment[];
+  /** Tokens before model tracking, distinct from a tracked but unnamed model. */
+  untracked: number;
 }
 
 export interface DashboardPeriodView {
   p: DashboardPeriod;
   month: boolean;
   bars: DashboardBar[];
+  legend: DashboardSegment[];
+  tracked: number;
   /** The last bar with a record (today, this month): the line above the bars speaks of it unless one is picked. */
   last: number;
   /** Per day recorded: from the first record (or the period's start) to today (or its end). */
@@ -37,9 +59,14 @@ export function readDashboardPeriod(history: DashboardResponse, name: DashboardP
   const p = history.periods[name];
   const month = p.grain === 'month';
   const since = history.since;
-  const bars: DashboardBar[] = p.points.map((point) => {
+  const stack = p.modelStack ?? [];
+  const legend = stack.map(({ model, totalTokens }, index) => ({ model, index, totalTokens }));
+  const bars: DashboardBar[] = p.points.map((point, i) => {
     const recorded = since !== null && (month ? point.date >= since.slice(0, 7) : point.date >= since) && point.date <= history.today.slice(0, point.date.length);
-    return { key: point.date, tokens: point.totalTokens ?? (recorded ? 0 : null), top: point.topModels };
+    const segments = legend.map((entry) => ({ ...entry, totalTokens: stack[entry.index]!.tokens[i]! })).filter((m) => m.totalTokens > 0);
+    const tokens = point.totalTokens ?? (recorded ? 0 : null);
+    const untracked = stack.length ? Math.max(0, (tokens ?? 0) - segments.reduce((n, m) => n + m.totalTokens, 0)) : 0;
+    return { key: point.date, tokens, top: point.topModels, segments, untracked };
   });
   const from = since !== null && since > p.from ? since : p.from;
   const to = p.to < history.today ? p.to : history.today;
@@ -51,6 +78,8 @@ export function readDashboardPeriod(history: DashboardResponse, name: DashboardP
     p,
     month,
     bars,
+    legend,
+    tracked: legend.reduce((n, m) => n + m.totalTokens, 0),
     last: bars.reduce((at, b, i) => (b.tokens !== null ? i : at), bars.length - 1),
     avg: p.totalTokens / Math.max(1, daysBetween(from, to)),
     peak,
@@ -74,10 +103,15 @@ export function dashboardShare(part: number, whole: number): string {
  */
 export function dashboardModelRows(p: DashboardPeriod): Array<{ model: string; totalTokens: number }> {
   const known = p.models.filter((m): m is typeof m & { model: string } => m.model !== null).map(({ model, totalTokens }) => ({ model, totalTokens }));
-  const named = known.filter((m) => m.model !== UNKNOWN_MODEL);
-  if (named.length === 0) return [];
+  const named = known.filter((m) => m.model !== UNKNOWN_MODEL && m.model !== OTHER_MODELS);
+  const other = known.find((m) => m.model === OTHER_MODELS);
+  if (!named.length && !other) return [];
   const unknown = known.filter((m) => m.model === UNKNOWN_MODEL);
-  const rows = named.length <= 5 ? named : [...named.slice(0, 4), { model: OTHER_MODELS, totalTokens: named.slice(4).reduce((n, m) => n + m.totalTokens, 0) }];
+  // The collector may have combined its own tail before we group the period.
+  const rows = named.length <= 5 && !other ? named : [
+    ...named.slice(0, 4),
+    { model: OTHER_MODELS, totalTokens: named.slice(4).reduce((n, m) => n + m.totalTokens, other?.totalTokens ?? 0) },
+  ];
   return [...rows, ...unknown];
 }
 

@@ -1,4 +1,6 @@
 import { DEFAULT_ACCOUNT_KEY, resolveProviderGroup, type HourlyTokenBucket, type SourceType } from './schemas.js';
+import { OTHER_MODELS } from './vocabulary.js';
+import { dashboardModelRows } from './dashboard-view.js';
 import { modelBaseId } from './model-names.js';
 import {
   countedOnce,
@@ -64,6 +66,9 @@ export interface DashboardPeriod {
   from: string;
   to: string;
   points: DashboardPoint[];
+  /** One column per legend entry, tokens in points order. The remainder of each
+   * point has no model records. Absent on older servers and before model tracking. */
+  modelStack?: Array<{ model: string; totalTokens: number; tokens: number[] }>;
   totalTokens: number;
   /** What the period's tokens would cost at API prices (`~$1,791`), and what API keys were billed. */
   apiEquivalentCostUsd: number;
@@ -109,6 +114,44 @@ function datesOf(month: string): string[] {
   const [y, m] = month.split('-').map(Number) as [number, number];
   const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
   return Array.from({ length: last }, (_, i) => `${month}-${String(i + 1).padStart(2, '0')}`);
+}
+
+/** The period's model totals are authoritative. Round each point's cumulative
+ * boundaries in model ID order before grouping, so a different period ranking
+ * never changes a day's counts. Missing history stays out of the model shares. */
+function modelStack(period: DashboardPeriod, points: Map<string, number>[]): DashboardPeriod['modelStack'] {
+  const totals = new Map<string, number>();
+  const rounded = points.map((point) => {
+    let sum = 0;
+    const values = new Map<string, number>();
+    for (const [model, n] of [...point].sort(([a], [b]) => a.localeCompare(b))) {
+      const start = Math.round(sum);
+      sum += n;
+      const count = Math.round(sum) - start;
+      if (!count) continue;
+      values.set(model, count);
+      totals.set(model, (totals.get(model) ?? 0) + count);
+    }
+    return values;
+  });
+
+  // A fractional model on the first or last local day can round to a token
+  // even if its own period total rounds to zero. Only then use the allocated
+  // totals for this legend, so no tracked token becomes "no model data".
+  const ids = new Set(period.models.map((m) => m.model));
+  const models = [...totals.keys()].every((model) => ids.has(model)) ? period.models : [...totals]
+    .map(([model, totalTokens]) => ({ model, totalTokens, byGroup: {} }))
+    .sort((a, b) => b.totalTokens - a.totalTokens);
+  const columns = dashboardModelRows({ ...period, models }).map((row) => ({ ...row, tokens: Array<number>(points.length).fill(0) }));
+  if (!columns.length) return undefined;
+  const byName = new Map(columns.map((column) => [column.model, column]));
+  rounded.forEach((point, i) => {
+    for (const [model, n] of point) {
+      const column = byName.get(model) ?? byName.get(OTHER_MODELS)!;
+      column.tokens[i] += n;
+    }
+  });
+  return columns;
 }
 
 /**
@@ -256,7 +299,7 @@ export function buildDashboard(
       }
     }
     const firstPrevious = grain === 'day' ? previous[0]! : `${previous[0]}-01`;
-    return {
+    const result: DashboardPeriod = {
       grain,
       from: grain === 'day' ? keys[0]! : `${keys[0]}-01`,
       to: grain === 'day' ? keys[keys.length - 1]! : today,
@@ -289,6 +332,9 @@ export function buildDashboard(
         .filter((m) => m.totalTokens > 0)
         .sort((a, b) => b.totalTokens - a.totalTokens),
     };
+    const stack = modelStack(result, [...points.values()].map((p) => p.models));
+    if (stack) result.modelStack = stack;
+    return result;
   };
 
   const previousMonth = monthShift(month, -1);
