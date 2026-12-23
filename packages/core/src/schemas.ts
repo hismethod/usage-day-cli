@@ -398,8 +398,10 @@ export const ServiceNoticeSchema = z.object({
   todo: BothLanguagesSchema.optional(),
   /** Where it is written: the change itself, the terms. */
   links: z.array(z.object({ label: BothLanguagesSchema, url: z.string().url().max(300) })).max(6),
-  /** A control the screens know (`antigravity-direct`); one they do not know is left out. */
+  /** A control the screens know (`CLAUDE_OFFER_ACTION`); one they do not know is left out. */
   action: z.string().min(1).max(40).optional(),
+  /** An offer's end (epoch ms): a screen holding an older summary stops showing it then too. */
+  until: z.number().int().positive().optional(),
   /** This person closed it: its box stays closed; the card's line about the stop and what to do stay. */
   dismissed: z.boolean().optional(),
 });

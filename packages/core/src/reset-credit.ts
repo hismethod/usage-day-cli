@@ -7,7 +7,7 @@
  */
 import { quotaWindow, readQuota, type QuotaBasis } from './aggregation.js';
 import { projectedFullAt, type ForecastPoint } from './limit-forecast.js';
-import type { WidgetProviderView } from './schemas.js';
+import type { ServiceNotice, WidgetProviderView } from './schemas.js';
 
 /** Only Codex (the `chatgpt` card) has reset credits a PC can read and use (Claude's are on claude.ai only). */
 export const RESET_CREDIT_GROUP = 'chatgpt';
@@ -337,4 +337,19 @@ export function resetSuggestion(input: {
 /** A confirmation's id: one per 사용하기 press, reused for every retry of that press. */
 export function isResetRequestId(id: unknown): id is string {
   return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+}
+
+/** The `action` of a notice that is a Claude limit reset offer (server notices.ts `CLAUDE_OFFERS`). */
+export const CLAUDE_OFFER_ACTION = 'claude-usage';
+
+/**
+ * The limit reset offer an account's sheet shows: until it ends, unless closed (`closed`: here, before
+ * the server has heard). Its card (`onCard`) says it only once it is about to lapse, as a Codex credit's
+ * does: an offer months away would stand under the numbers all that time.
+ */
+export function claudeOffer(view: Pick<WidgetProviderView, 'notice'>, nowMs: number, closed: readonly string[], onCard = false): ServiceNotice | null {
+  const offer = view.notice;
+  if (offer?.action !== CLAUDE_OFFER_ACTION || !offer.until || closed.includes(offer.id)) return null;
+  const left = offer.until - nowMs;
+  return left > 0 && (!onCard || left <= RESET_SUGGEST.expiringWithinMs) ? offer : null;
 }
