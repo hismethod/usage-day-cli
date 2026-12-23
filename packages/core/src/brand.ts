@@ -33,6 +33,8 @@ export const APP_MARK = {
   viewBox: '212 212 600 600',
   lit: 'M523 212.2A300 300 0 0 1 811.8 501L736 501Q535.78 488.22 523 288ZM811.8 523A300 300 0 0 1 523 811.8L523 736Q535.78 535.78 736 523ZM501 811.8A300 300 0 0 1 212.2 523L288 523Q488.22 535.78 501 736Z',
   used: 'M212.2 501A300 300 0 0 1 501 212.2L501 288Q488.22 488.22 288 501Z',
+  /** The star the four petals leave open between them, lit on Christmas Day (web and README widgets). */
+  star: 'M523 288Q535.78 488.22 736 501V523Q535.78 535.78 523 736H501Q488.22 535.78 288 523V501Q488.22 488.22 501 288Z',
   /** The used petal's opacity wherever the mark is one colour (header, favicon, themed icon). */
   usedOpacity: 0.3,
 } as const;
