@@ -207,7 +207,8 @@ function themeDeclarations(theme: ThemeName, prefix: string): string {
 
 /**
  * Emits every token as CSS custom properties. Light is the `:root` default; dark applies under
- * `.dark` (web app) or `[data-theme="dark"]` (iframe embed).
+ * `.dark` (web app) or `[data-theme="dark"]` (iframe embed). `[data-theme="light"]` is a light part
+ * of a page that may be dark (the front page's white scenes).
  */
 export function buildCssVariables(prefix = 'aiu'): string {
   const radii = Object.entries(RADIUS).map(([name, px]) => `--${prefix}-radius-${name}:${px}px;`);
@@ -224,6 +225,7 @@ export function buildCssVariables(prefix = 'aiu'): string {
   ].join('');
   return [
     `:root{${shared}${themeDeclarations('light', prefix)}}`,
+    `[data-theme="light"]{${themeDeclarations('light', prefix)}}`,
     `.dark,[data-theme="dark"]{${themeDeclarations('dark', prefix)}}`,
     `@supports (transition-timing-function:linear(0,1)){:root{--${prefix}-ease-spring:${MOTION.ease.spring};}}`,
   ].join('\n');
