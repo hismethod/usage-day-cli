@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ALL_ACCOUNTS_KEY, resetMark, type HourlyTokenBucket, type IngestPayload, type ModelDayTokens } from '@ai-usage-widget/core';
+import type { TerminalLimit } from './terminal.js';
 
 /**
  * What this PC last got the server to store, so a 5-minute sync sends only the hours that changed.
@@ -11,7 +12,7 @@ import { ALL_ACCOUNTS_KEY, resetMark, type HourlyTokenBucket, type IngestPayload
  * self-heal) sends everything; the rest send the buckets whose numbers differ from what was last
  * accepted, usually the current hour or two. The token totals in each snapshot still go every time.
  *
- * Kept in `~/.ai-usage-widget/sync-state.json` (mode 0600). Only numbers and hour stamps.
+ * Kept in `~/.ai-usage-widget/sync-state.json` (mode 0600). No credentials or user-supplied names.
  */
 export interface SyncState {
   version: 1;
@@ -25,6 +26,8 @@ export interface SyncState {
   /** `limitsSignature` of the last accepted push, and when it went. */
   limits?: string;
   pushedAt?: number;
+  /** Same lifecycle as the PC link, including Mac and Windows app sign-out. */
+  terminal?: TerminalLimit[];
   /** Per stream: `day model` -> fingerprint of the model day the server accepted (#252). */
   models?: Record<string, Record<string, string>>;
   /** When model days last went. */

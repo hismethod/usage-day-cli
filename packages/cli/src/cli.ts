@@ -8,6 +8,8 @@ import { trustSystemCertificates, useSystemProxy } from './network.js';
 import { CLI_VERSION, installedCli, settleUpdateOnStart } from './update.js';
 
 const argv = process.argv.slice(2);
+// A status line runs on every Claude update. It never needs the network or collection flags.
+const status = argv[0] === 'statusline';
 // Git Bash's terminal is not UTF-8 by default (LANG=en_US): its marks become ASCII there, or they
 // arrive as stray bytes that garble the line.
 if (process.env.MSYSTEM && !/utf-?8/i.test(process.env.LC_ALL || process.env.LC_CTYPE || process.env.LANG || '')) {
@@ -19,7 +21,7 @@ if (process.env.MSYSTEM && !/utf-?8/i.test(process.env.LC_ALL || process.env.LC_
   }
 }
 // The history backfill (history.ts) reads up to 13 months of logs once, behind whatever the person is doing.
-if (argv.includes('--history')) {
+if (!status && argv.includes('--history')) {
   try {
     os.setPriority(os.constants.priority.PRIORITY_LOW);
   } catch {
@@ -28,20 +30,20 @@ if (argv.includes('--history')) {
 }
 // `--log <file>`: the Windows background task runs with no console; what it says is appended here.
 const logAt = argv.indexOf('--log');
-if (logAt >= 0 && argv[logAt + 1]) {
+if (!status && logAt >= 0 && argv[logAt + 1]) {
   const log = fs.createWriteStream(argv.splice(logAt, 2)[1]!, { flags: 'a' });
   process.stdout.write = process.stderr.write = log.write.bind(log) as typeof process.stdout.write;
 }
 // First, before anything that could fail: a just-updated CLI that keeps dying as the background
 // job goes back to the version before it (update.ts).
 const putBack =
-  argv.includes('--live') && path.resolve(process.argv[1] ?? '') === installedCli(os.homedir()) ? settleUpdateOnStart(os.homedir()) : null;
+  !status && argv.includes('--live') && path.resolve(process.argv[1] ?? '') === installedCli(os.homedir()) ? settleUpdateOnStart(os.homedir()) : null;
 if (putBack !== null) {
   process.stderr.write(`${new Date().toISOString()} Version ${CLI_VERSION} never synced; put version ${putBack} back. Restarting.\n`);
 }
 // A company network: the system's certificates and proxy, as the browser uses them (network.ts).
 // Not for `--version`, which the apps ask before every start.
-if (putBack === null && argv[0] !== '--version') {
+if (!status && putBack === null && argv[0] !== '--version') {
   const flag = (name: string) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
   trustSystemCertificates();
   await useSystemProxy(

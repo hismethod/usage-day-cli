@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url';
 import type { CliIo, FirstSync } from './index.js';
 import { BRAND_CONFIG } from '@ai-usage-widget/core';
 import { networkReason, networkText } from './network.js';
+import { withHomeLock } from './home-lock.js';
+import { statusHint } from './statusline.js';
+import { installedCli } from './update.js';
 import { paint, type Lang } from './ui.js';
 
 /**
@@ -101,7 +104,7 @@ export interface ConnectDefaults {
   server: string;
   homeDir: string;
   /** Runs one full sync for `homeDir` (the CLI's own `collect --push --full`). */
-  sync?: (homeDir: string) => Promise<FirstSync>;
+  sync?: (homeDir: string, onCollected: (meters: string[]) => void) => Promise<FirstSync>;
   /** Stands in for FIRST_SYNC_TIMEOUT_MS (tests). */
   firstSyncTimeoutMs?: number;
 }
@@ -539,9 +542,12 @@ async function finishConnect(args: ConnectArgs, io: CliIo, defaults: ConnectDefa
   else if (args.background) io.stdout(`${p.fail('!')} ${t.noScheduler}`);
   if (platform === 'linux' && process.env.WSL_DISTRO_NAME) io.stdout(`  ${p.dim(t.wsl)}`);
 
+  let meters: string[] = [];
+  let sent = false;
   if (defaults.sync) {
     io.stdout(`${p.dim('→')} ${t.collecting}`);
-    const work = defaults.sync(args.homeDir).catch((err: unknown): FirstSync => ({ error: (err as Error).message }));
+    // Keep local readings available even if the upload stalls or fails.
+    const work = defaults.sync(args.homeDir, (lines) => { meters = lines; }).catch((err: unknown): FirstSync => ({ error: (err as Error).message }));
     const first = await within(work, defaults.firstSyncTimeoutMs ?? FIRST_SYNC_TIMEOUT_MS);
     if (first === 'timeout') {
       // The background job is already running and reads the logs on its own, holding none of this terminal.
@@ -550,6 +556,7 @@ async function finishConnect(args: ConnectArgs, io: CliIo, defaults: ConnectDefa
       io.stdout(`${p.fail('✗')} ${t.failed(first.error)}`);
     } else {
       io.stdout('');
+      sent = true;
       for (const line of first.lines) io.stdout(line);
       io.stdout('');
       io.stdout(`${p.ok('✓')} ${p.bold(first.summary)}`);
@@ -559,6 +566,11 @@ async function finishConnect(args: ConnectArgs, io: CliIo, defaults: ConnectDefa
 
   io.stdout('');
   io.stdout(p.bold(t.done));
+  for (const line of meters) io.stdout(line);
+  if (sent && meters.length && path.resolve(process.argv[1] ?? '') === installedCli(args.homeDir)) {
+    const label = io.lang === 'ko' ? 'Claude Code 상태 줄 켜기' : 'Enable in Claude Code';
+    io.stdout(p.dim(label + '  ' + statusHint(args.homeDir, 'on', platform === 'win32')));
+  }
   if (scheduler) io.stdout(t.background);
   io.stdout(t.dashboard(base));
   return 0;
@@ -593,7 +605,7 @@ async function connectWithCode(args: ConnectArgs, io: CliIo, defaults: ConnectDe
     );
     return 1;
   }
-  saveToken(args.homeDir, base, body.ingestToken);
+  await withHomeLock(args.homeDir, () => saveToken(args.homeDir, base, body.ingestToken!));
   return finishConnect(args, io, defaults, base);
 }
 
@@ -640,16 +652,17 @@ export async function runConnect(argv: string[], io: CliIo, defaults: ConnectDef
     return 1;
   }
 
-  saveToken(args.homeDir, base, token);
+  await withHomeLock(args.homeDir, () => saveToken(args.homeDir, base, token));
   return finishConnect(args, io, defaults, base);
 }
 
 export async function runDisconnect(argv: string[], io: CliIo, defaults: ConnectDefaults): Promise<number> {
   const args = parseConnectArgs(argv, defaults);
   const file = configFile(args.homeDir);
+  const before = readTextOr(file, '');
   let saved: { server?: string; token?: string } = {};
   try {
-    saved = JSON.parse(fs.readFileSync(file, 'utf8')) as typeof saved;
+    saved = JSON.parse(before) as typeof saved;
   } catch {
     // Nothing saved: still remove the background job below.
   }
@@ -663,7 +676,14 @@ export async function runDisconnect(argv: string[], io: CliIo, defaults: Connect
       io.stderr('Could not reach the server; the token stays listed under connected devices until you remove it.');
     }
   }
-  const { removedAgent } = await forgetThisComputer(args.homeDir, io, { background: args.background });
-  io.stdout(`Disconnected${removedAgent ? ' and stopped the background sync' : ''}.`);
+  const result = await withHomeLock(args.homeDir, () => {
+    if (readTextOr(file, '') !== before) return null;
+    return forgetThisComputer(args.homeDir, io, { background: args.background });
+  });
+  if (!result) {
+    io.stderr('The connection changed. Kept the new settings.');
+    return 1;
+  }
+  io.stdout(`Disconnected${result.removedAgent ? ' and stopped the background sync' : ''}.`);
   return 0;
 }

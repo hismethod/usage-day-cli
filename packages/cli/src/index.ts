@@ -22,6 +22,9 @@ import { networkReason, networkText, type NetworkReason } from './network.js';
 import { CLI_VERSION, UPDATE_CHECK_MS, confirmUpdate, installedCli, readUpdateState, updateCli } from './update.js';
 import { keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, writeSyncState } from './sync-state.js';
 import { detectLang, paint, type Lang } from './ui.js';
+import { withHomeLock } from './home-lock.js';
+import { configureStatusLine } from './statusline.js';
+import { terminalLimits, terminalStatus, terminalSummary } from './terminal.js';
 import { stableDeviceId } from './device-id.js';
 import {
   LOCAL_COLLECTOR_PROVIDERS,
@@ -52,6 +55,7 @@ export interface CliIo {
   lang?: Lang;
   /** ANSI accents, for a terminal only. */
   color?: boolean;
+  columns?: number;
 }
 
 export interface ParsedCollectArgs {
@@ -117,6 +121,10 @@ export function readCliConfig(file: string): CliConfigFile {
   } catch {
     return {};
   }
+}
+
+function linkTarget(config: CliConfigFile): string | null {
+  return config.server && config.token ? syncTarget(config.server, config.token) : null;
 }
 
 function writeCliConfig(file: string, config: CliConfigFile): void {
@@ -264,6 +272,8 @@ function formatHelp(): string {
     '       ai-usage connect --server <your site> [--code <CODE>]',
     '                                              Link this PC (approve once in the browser, or with a code)',
     '       ai-usage disconnect                     Unlink this PC and stop background sync',
+    '       ai-usage statusline                     Show cached usage and local reset times (offline)',
+    '       ai-usage statusline on|off              Enable or remove the Usage.day line in Claude Code',
     '       ai-usage collect [options]',
     '',
     'Options:',
@@ -292,6 +302,7 @@ function formatHelp(): string {
 }
 
 interface ResolvedSettings {
+  savedTarget: string | null;
   server: string;
   token?: string;
   accountKey?: string;
@@ -465,6 +476,7 @@ async function collectAndPush(
   settings: ResolvedSettings,
   io: CliIo,
   live?: { refresh: boolean; memo: LimitsMemo },
+  onCollected?: (meters: string[]) => void,
 ): Promise<Round> {
   // Antigravity's limits from agy (#257): the server's latest word on its switch, before a read is due.
   if (live?.refresh && parsed.push && !parsed.dryRun) {
@@ -496,6 +508,7 @@ async function collectAndPush(
   // their own account keys and no tokens, so the alias above and the token counts stay untouched.
   // Final defense-in-depth zero-credential check before printing or pushing
   assertNoSensitiveData(bundle);
+  onCollected?.(terminalSummary(terminalLimits(bundle.payload), io));
 
   let pushResult: PushResult | undefined;
   if (parsed.push && !parsed.dryRun) {
@@ -555,14 +568,31 @@ async function collectAndPush(
     } catch {
       // Optional JSON response
     }
-    if (response.status === 401 && body.error === 'token_revoked') {
-      await forgetThisComputer(homeDir, io, { why: 'removed' });
-      io.stdout('This computer was removed from your account. Stopped the background sync and deleted its settings.');
+    // Validate after acquiring the same lock as connect/disconnect, including for a late 401.
+    if (response.status === 401 && body.error === 'token_revoked' && settings.savedTarget === target) {
+      const removed = await withHomeLock(homeDir, () => {
+        if (linkTarget(readCliConfig(cliConfigPath(homeDir))) !== target) return null;
+        return forgetThisComputer(homeDir, io, { why: 'removed' });
+      });
+      if (removed) io.stdout('This computer was removed from your account. Stopped the background sync and deleted its settings.');
       return 'uninstalled';
     }
     // Whether its owner has reset credits on (#246): the live sync then reads them and asks for uses.
     if (live) noteResetSwitch(live.memo, response.status, body);
     if (!response.ok) return { error: describePushFailure(response.status, body.error), reason: 'server' };
+    // An ad hoc push to another target must leave this PC's linked state alone.
+    if (!settings.savedTarget || settings.savedTarget === target) {
+      const marks = recordPush(state, bundle.payload, {
+        target, nowMs: bundle.collectedAt, full: plan.full, tokenKeys: kept.tokenKeys, models: plan.models,
+      });
+      if (settings.savedTarget) marks.terminal = terminalLimits(bundle.payload);
+      const saved = await withHomeLock(homeDir, () => {
+        if (linkTarget(readCliConfig(cliConfigPath(homeDir))) !== settings.savedTarget) return false;
+        writeSyncState(stateFile, marks);
+        return true;
+      });
+      if (!saved) return 'uninstalled';
+    }
     pushedThisRun = true;
     // The server wants this PC's older days (its `history-backfill` switch): a process of its own sends them.
     if (live && body.history === true) {
@@ -585,10 +615,6 @@ async function collectAndPush(
         spawn: io.spawnDetached,
       });
     }
-    writeSyncState(
-      stateFile,
-      recordPush(state, bundle.payload, { target, nowMs: bundle.collectedAt, full: plan.full, tokenKeys: kept.tokenKeys, models: plan.models }),
-    );
     pushResult = {
       status: response.status,
       accepted: body.accepted,
@@ -649,6 +675,7 @@ function resolveSettings(parsed: ParsedCollectArgs): ResolvedSettings {
   const saved = readCliConfig(cliConfigPath(parsed.homeDir));
   const accountLabel = parsed.accountLabel ?? saved.accountLabel;
   return {
+    savedTarget: linkTarget(saved),
     server: parsed.endpoint ?? process.env.AI_USAGE_ENDPOINT ?? saved.server ?? DEFAULT_SERVER_URL,
     token: parsed.token ?? process.env.AI_USAGE_INGEST_TOKEN ?? saved.token,
     accountLabel,
@@ -679,11 +706,14 @@ function noteSyncError(homeDir: string, reason: SyncFailure | null): void {
 }
 
 /** `connect`'s first sync: everything once, described for the person waiting at the terminal. */
-async function firstSync(homeDir: string, io: CliIo): Promise<FirstSync> {
+async function firstSync(homeDir: string, io: CliIo, onCollected: (meters: string[]) => void): Promise<FirstSync> {
   const parsed = parseCliArgs(['collect', '--push', '--full', '--home', homeDir]);
   const settings = resolveSettings(parsed);
-  const round = await collectAndPush(parsed, settings, io);
-  if (round === 'uninstalled') return { error: 'this computer was removed from your account' };
+  const round = await collectAndPush(parsed, settings, io, undefined, onCollected);
+  if (round === 'uninstalled') {
+    onCollected([]);
+    return { error: 'this computer was removed from your account' };
+  }
   if ('error' in round) return round;
   const lang = io.lang ?? 'en';
   return {
@@ -693,18 +723,53 @@ async function firstSync(homeDir: string, io: CliIo): Promise<FirstSync> {
   };
 }
 
+function terminalColumns(): number | undefined {
+  const columns = process.stdout.columns || Number(process.env.COLUMNS);
+  return Number.isSafeInteger(columns) && columns > 0 ? columns : undefined;
+}
+
 export async function runCli(
   argv: string[],
   io: CliIo = {
     stdout: (line) => process.stdout.write(`${line}\n`),
     stderr: (line) => process.stderr.write(`${line}\n`),
-    lang: detectLang(),
-    color: Boolean(process.stdout.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb',
+    // Reading the numeric line needs no locale lookup (Intl starts ICU on every invocation).
+    lang: argv[0] === 'statusline' && (!argv[1] || argv[1] === '--claude') ? undefined : detectLang(),
+    columns: terminalColumns(),
+    color: Boolean(process.stdout.isTTY || (argv[0] === 'statusline' && argv[1] === '--claude')) &&
+      process.env.NO_COLOR === undefined && process.env.TERM !== 'dumb',
   },
 ): Promise<number> {
   if (argv[0] === '--version') {
     io.stdout(String(CLI_VERSION));
     return 0;
+  }
+  if (argv[0] === 'statusline') {
+    const home = os.homedir();
+    const action = argv[1];
+    if (argv.length === 1 || (argv.length === 2 && action === '--claude')) {
+      // Claude supplies COLUMNS but reserves space for the gutter and clips overflowing text.
+      const columns = action === '--claude' && io.columns ? Math.max(1, io.columns - 4) : io.columns;
+      // A previous process can finish writing after reconnect. Verify the current link on every read.
+      const state = readSyncState(syncStatePath(home));
+      const limits = state?.target === linkTarget(readCliConfig(cliConfigPath(home))) ? state.terminal : undefined;
+      io.stdout(terminalStatus(limits ?? [], { ...io, columns }));
+      return 0;
+    }
+    if (argv.length === 2 && (action === 'on' || action === 'off')) {
+      const dir = process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
+      const result = await withHomeLock(home, () =>
+        configureStatusLine(action, home, dir, io.lang ?? 'en', (io.platform ?? process.platform) === 'win32'),
+      ).catch(() => ({
+        code: 1,
+        message: io.lang === 'ko' ? '잠시 뒤에 상태 줄 설정을 다시 시도해 주세요.' : 'Try updating the status line again later.',
+      }));
+      if (result.code) io.stderr(result.message);
+      else io.stdout(result.message);
+      return result.code;
+    }
+    io.stderr('Usage: ai-usage statusline [on|off]');
+    return 2;
   }
   if (argv[0] === 'connect' || argv[0] === 'disconnect') {
     const run = argv[0] === 'connect' ? runConnect : runDisconnect;
@@ -712,7 +777,7 @@ export async function runCli(
       return await run(argv.slice(1), io, {
         server: DEFAULT_SERVER_URL,
         homeDir: os.homedir(),
-        sync: (homeDir) => firstSync(homeDir, io),
+        sync: (homeDir, onCollected) => firstSync(homeDir, io, onCollected),
       });
     } catch (err) {
       io.stderr(`Error: ${(err as Error).message}`);
@@ -737,12 +802,17 @@ export async function runCli(
   const settings = resolveSettings(parsed);
 
   if (parsed.saveConfig) {
-    writeCliConfig(configFile, {
-      server: settings.server,
-      ...(settings.token ? { token: settings.token } : {}),
-      ...(settings.accountLabel ? { accountLabel: settings.accountLabel } : {}),
-      ...(settings.accountKey ? { accountKey: settings.accountKey } : {}),
-      ...(settings.pinnedDeviceId ? { deviceId: settings.pinnedDeviceId } : {}),
+    const home = parsed.homeDir ?? os.homedir();
+    await withHomeLock(home, () => {
+      if (linkTarget(readCliConfig(configFile)) !== linkTarget(settings)) fs.rmSync(syncStatePath(home), { force: true });
+      writeCliConfig(configFile, {
+        server: settings.server,
+        ...(settings.token ? { token: settings.token } : {}),
+        ...(settings.accountLabel ? { accountLabel: settings.accountLabel } : {}),
+        ...(settings.accountKey ? { accountKey: settings.accountKey } : {}),
+        ...(settings.pinnedDeviceId ? { deviceId: settings.pinnedDeviceId } : {}),
+      });
+      settings.savedTarget = linkTarget(settings);
     });
     io.stderr(`Saved server, token and account to ${configFile} (mode 0600)`);
   }
