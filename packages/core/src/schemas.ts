@@ -491,6 +491,8 @@ export const WidgetSummaryResponseSchema = z
     providers: z.array(WidgetProviderViewSchema),
     // 26 weeks for a widget's heatmap (and room for a year); the dashboard asks for 30 days.
     dailyHistory: z.array(DailyHistoryPointSchema).max(371),
+    // Only when the phone requests the compact widget history alongside its usual summary.
+    history26w: z.array(z.number().int().nonnegative()).length(182).optional(),
   })
   .strict()
   .superRefine(addSensitiveDataIssues);

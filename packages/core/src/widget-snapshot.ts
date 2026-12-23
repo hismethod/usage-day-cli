@@ -124,6 +124,9 @@ export interface WidgetTokenSummary {
   history: Array<{ date: string; total: number }>;
   /** Last 30 local days, the same way, for a token widget set to 30일. Older snapshots leave it out. */
   history30d: Array<{ date: string; total: number }>;
+  /** 26 × 7 daily totals ending on the last date in history. As on the dashboard,
+   * retained UTC days (older than 35 days) are assigned by UTC noon. */
+  history26w?: number[];
   /**
    * Every account among the 8 with the most tokens today, in 7 days or in 30 days, most tokens today
    * first. A token widget lists its own period's (`periodProviders`).
@@ -185,6 +188,17 @@ export function safeAlias(label: string | undefined): string | undefined {
   const alias = label?.trim();
   if (!alias || alias.length > ACCOUNT_LABEL_MAX_LENGTH || alias.includes('@')) return undefined;
   return isSensitiveDataFree(alias) ? alias : undefined;
+}
+
+export const WIDGET_HISTORY_DAYS = 26 * 7;
+
+/** Keep detailed days at the requested length. Both phone and widget get only totals for older days. */
+export function withWidgetHistory(summary: WidgetSummaryResponse, days: number): WidgetSummaryResponse {
+  return {
+    ...summary,
+    dailyHistory: summary.dailyHistory.slice(-days),
+    history26w: summary.dailyHistory.slice(-WIDGET_HISTORY_DAYS).map((d) => d.totalTokens),
+  };
 }
 
 export const WIDGET_MAX_ITEMS = 8;
@@ -360,6 +374,7 @@ export function buildWidgetSnapshot(
       tokens7d: total('7d'),
       tokens30d: total('30d'),
       history: summary.dailyHistory.slice(-7).map((d) => ({ date: d.date, total: d.totalTokens })),
+      ...(summary.history26w ? { history26w: summary.history26w } : {}),
       history30d: summary.dailyHistory.slice(-30).map((d) => ({ date: d.date, total: d.totalTokens })),
       providers,
       // The newest token reading: the token widgets' 기준 시각.
