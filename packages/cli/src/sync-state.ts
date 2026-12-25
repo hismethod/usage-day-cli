@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ALL_ACCOUNTS_KEY, resetMark, type HourlyTokenBucket, type IngestPayload, type ModelDayTokens } from '@ai-usage-widget/core';
+import type { OffList } from '@ai-usage-widget/collectors-local';
 import type { TerminalLimit } from './terminal.js';
 
 /**
@@ -32,7 +33,14 @@ export interface SyncState {
   models?: Record<string, Record<string, string>>;
   /** When model days last went. */
   modelsAt?: number;
+  /** What its owner removed, as the server last said it (off.ts). Absent: never heard from this server. */
+  off?: OffList;
+  /** When the server last had this PC send everything again (`resend`). */
+  resentAt?: number;
 }
+
+/** `resend` from a server is taken at most this often: the daily full send catches the rest. */
+export const RESEND_EVERY_MS = 3600_000;
 
 /** A full send at least this often, in case the server lost rows (restore, account re-added). */
 export const FULL_RESYNC_MS = 24 * 3600_000;
@@ -209,9 +217,15 @@ export function planPush(
 export function recordPush(
   state: SyncState | null,
   collected: IngestPayload,
-  opts: { target: string; nowMs: number; full: boolean; tokenKeys?: Record<string, string>; models?: boolean },
+  opts: { target: string; nowMs: number; full: boolean; tokenKeys?: Record<string, string>; models?: boolean; off?: OffList; resend?: boolean },
 ): SyncState {
   const sameTarget = state?.target === opts.target;
+  const before = sameTarget ? state : null;
+  const off = opts.off ?? before?.off;
+  // The server deleted what it had of a removed service, and these marks still say it is there: once one is
+  // back (or the server found nothing where a changed hour went), everything goes with the next push.
+  const back = (before?.off ?? []).some((o) => !off?.includes(o));
+  const resend = Boolean(opts.resend) && !opts.full && opts.nowMs - (before?.resentAt ?? 0) >= RESEND_EVERY_MS;
   const sent: SyncState['sent'] = sameTarget && !opts.full ? { ...state!.sent } : {};
   for (const snapshot of collected.snapshots) {
     if (!snapshot.hourlyBuckets) continue;
@@ -229,12 +243,14 @@ export function recordPush(
   return {
     version: 1,
     target: opts.target,
-    lastFullAt: opts.full ? opts.nowMs : (state?.lastFullAt ?? opts.nowMs),
+    lastFullAt: back || resend ? 0 : opts.full ? opts.nowMs : (state?.lastFullAt ?? opts.nowMs),
     sent,
     limits: limitsSignature(collected),
     pushedAt: opts.nowMs,
     models,
     ...(modelsSent ? { modelsAt: opts.nowMs } : state?.modelsAt !== undefined ? { modelsAt: state.modelsAt } : {}),
     ...((opts.tokenKeys ?? state?.tokenKeys) ? { tokenKeys: opts.tokenKeys ?? state?.tokenKeys } : {}),
+    ...(off ? { off } : {}),
+    ...(resend ? { resentAt: opts.nowMs } : before?.resentAt ? { resentAt: before.resentAt } : {}),
   };
 }

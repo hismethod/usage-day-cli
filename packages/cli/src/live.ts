@@ -44,12 +44,12 @@ export function liveNext(c: LiveClock, now: number): { refreshLimits: boolean } 
 }
 
 /** 'restart': a new CLI was installed; the live sync ends and the background job starts it. */
-export type LiveRoundResult = 'uninstalled' | 'restart' | { error: string } | { newTokens: boolean };
+export type LiveRoundResult = 'uninstalled' | 'restart' | { error: string } | { newTokens: boolean; again?: boolean };
 
 export interface LiveDeps {
   homeDir: string;
-  /** Log folders to watch (missing ones are watched once they appear). */
-  dirs: string[];
+  /** Log folders to watch, asked before each look (missing ones are watched once they appear, one no longer named is let go). */
+  dirs: () => string[];
   round: (refreshLimits: boolean) => Promise<LiveRoundResult>;
   /** Whether a log grew without a folder event (Windows); asked every LIVE_CHANGE_POLL_MS. */
   changed?: () => Promise<boolean>;
@@ -121,7 +121,13 @@ export async function runLive(deps: LiveDeps): Promise<number> {
   };
   const watchNewFolders = () => {
     if (clock.polling) return;
-    for (const dir of deps.dirs) {
+    const dirs = deps.dirs();
+    for (const [dir, watcher] of watchers) {
+      if (dirs.includes(dir)) continue;
+      watcher.close();
+      watchers.delete(dir);
+    }
+    for (const dir of dirs) {
       if (watchers.has(dir) || !fs.existsSync(dir)) continue;
       try {
         const watcher = fs.watch(dir, { recursive: true }, onChange);
@@ -187,9 +193,10 @@ export async function runLive(deps: LiveDeps): Promise<number> {
       } else {
         lastError = '';
         if (result.newTokens) clock.changedAt = Math.max(clock.changedAt, startedAt);
+        if (result.again) clock.limitsAt = 0; // a removed service is back: read it now, not at the next limits round
         forgetLogsNotReadSince(startedAt); // every recent log was read this round; the rest fell out of the 30 days
       }
-      if (next.refreshLimits) watchNewFolders();
+      watchNewFolders();
     }
   } finally {
     if (poll) clearInterval(poll);

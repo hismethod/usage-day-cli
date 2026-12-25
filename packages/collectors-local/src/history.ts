@@ -4,6 +4,7 @@ import { HISTORY_PROVIDERS, aggregateModelDays, historyWindow, type HistoryPaylo
 import { antigravityHeldSteps, antigravityLogFiles, readAntigravityFiles, type Transcript } from './antigravity.js';
 import { claudeLogFiles, readClaudeFiles, type LocalCollectorOptions } from './claude-code.js';
 import { codexLogFiles, readCodexFiles } from './codex.js';
+import { isOff, type OffList } from './off.js';
 import { readFailures, type DiscoveredFile, type MonthSlice } from './fs-utils.js';
 
 export type HistoryMonth = Pick<HistoryPayload, 'month' | 'providers'>;
@@ -29,7 +30,7 @@ const DAY_MS = 86_400_000;
  * shortcut: one log is held whole while it is read (a Claude message's or Codex response's chunks are weighed together), so a single log much larger than a month of the others raises the peak by its size; read such a log a month at a time if one ever shows up.
  */
 export async function readHistory(
-  options: Omit<LocalCollectorOptions, 'liveLimits' | 'logins'> & { platform?: NodeJS.Platform },
+  options: Omit<LocalCollectorOptions, 'liveLimits' | 'logins'> & { platform?: NodeJS.Platform; off?: OffList },
   send: (month: HistoryMonth) => Promise<void>,
 ): Promise<{ since: string; before: string; months: number; filesScanned: number; incomplete: HistoryProvider[] }> {
   const nowMs = options.nowMs ?? Date.now();
@@ -46,13 +47,15 @@ export async function readHistory(
     incomplete.add(providerId);
     return undefined;
   };
+  // A tool whose service was removed has no files here: none of its logs or folders is opened.
+  const files = async <T>(providerId: HistoryProvider, list: () => Promise<T[]>) => (isOff(options.off, providerId) ? [] : readsAll(providerId, list));
   const steps = new Set<string>();
   // A log written before `since` holds nothing newer: logs are appended to (a compressed one is written later still).
   const tools: Record<HistoryProvider, { files: DiscoveredFile[] | undefined; read: (files: never[], slice: MonthSlice) => Promise<TokenUsageRecord[]> }> = {
-    claude_code: { files: await readsAll('claude_code', async () => (await claudeLogFiles(local, sinceMs)) ?? []), read: async (files, slice) => (await readClaudeFiles(files, slice)).records },
-    codex: { files: await readsAll('codex', () => codexLogFiles(local, sinceMs)), read: async (files, slice) => (await readCodexFiles(files, slice)).records },
+    claude_code: { files: await files('claude_code', async () => (await claudeLogFiles(local, sinceMs)) ?? []), read: async (files, slice) => (await readClaudeFiles(files, slice)).records },
+    codex: { files: await files('codex', () => codexLogFiles(local, sinceMs)), read: async (files, slice) => (await readCodexFiles(files, slice)).records },
     antigravity: {
-      files: await readsAll('antigravity', async () => {
+      files: await files('antigravity', async () => {
         const files = await antigravityLogFiles(local, sinceMs);
         for (const key of await antigravityHeldSteps(files, local.homeDir, nowMs)) steps.add(key);
         return files;

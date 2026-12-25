@@ -32,6 +32,7 @@ import {
   withClaudeTeamPlans,
 } from './native-limits.js';
 import { readCodexResetCredits } from './codex-reset-credits.js';
+import { isOff, withoutOff, type OffList } from './off.js';
 
 /** How often the live sync reads Codex reset credits (it starts Codex's app server): its idle limits pace. */
 export const RESET_CREDIT_READ_MS = 10 * 60_000;
@@ -51,6 +52,8 @@ export interface CollectAllLocalOptions extends TimezoneOptions {
   homeDir?: string;
   nowMs?: number;
   providers?: LocalCollectorProviderId[];
+  /** Removed on the dashboard (off.ts): a service that is off is not read here; collectMachine sends nothing of either. */
+  off?: OffList;
   deviceId?: string;
   /** Which account of each service this machine's logs belong to (an alias, never an email). */
   accountKey?: string;
@@ -98,6 +101,8 @@ export interface LimitsMemo {
    * on a fresh "on" (review B1); everything else about it lives in the PC's state file (agy-usage.json).
    */
   agy?: { since: number; confirmedAt: number };
+  /** What its owner removed, asked before any push got through (cli off.ts): the last list, if one came, and when. */
+  off?: { askedAt: number; list?: OffList };
 }
 
 export interface LocalCollectionBundle {
@@ -124,7 +129,7 @@ export function createAnonymousDeviceId(
 function teamPlans(options: CollectAllLocalOptions, homeDir: string, env: Record<string, string | undefined>): Map<string, string> {
   const memo = options.limits?.memo;
   if (memo?.claudeTeamPlans && !options.limits!.refresh) return memo.claudeTeamPlans;
-  const plans = readClaudeTeamPlans(homeDir, env);
+  const plans = isOff(options.off, 'claude') ? new Map<string, string>() : readClaudeTeamPlans(homeDir, env);
   if (memo) memo.claudeTeamPlans = plans;
   return plans;
 }
@@ -135,7 +140,7 @@ export async function collectAllLocal(
   const homeDir = options.homeDir ?? os.homedir();
   const realHome = path.resolve(homeDir) === path.resolve(os.homedir());
   const nowMs = options.nowMs ?? Date.now();
-  const providers = options.providers ?? [...LOCAL_COLLECTOR_PROVIDERS];
+  const providers = (options.providers ?? [...LOCAL_COLLECTOR_PROVIDERS]).filter((id) => !isOff(options.off, id));
 
   const tzCtx = resolveTimezoneContext(nowMs, {
     timezone: options.timezone ?? (options.tzOffsetMinutes === undefined ? getSystemTimezone() : undefined),
@@ -236,21 +241,23 @@ export {
 };
 export { clineTaskDirs, modelServiceGroup } from './other-tools.js';
 export { readHistory, type HistoryMonth } from './history.js';
+export { isOff, withoutOff, type OffList } from './off.js';
 export { forgetLogsNotReadSince, logsChangedSince, readLogsIncrementally } from './fs-utils.js';
 
 /**
  * Folders an AI tool writes its usage logs into, existing or not: the live sync watches them to
  * send new tokens soon after they are written. Every round still reads every collector, so a
- * folder created later is picked up by the next limit refresh.
+ * folder created later is picked up by the next limit refresh. Not those of a service that is off.
  */
-export function localLogDirs(homeDir: string, env: Record<string, string | undefined> = process.env): string[] {
+export function localLogDirs(homeDir: string, env: Record<string, string | undefined> = process.env, off?: OffList): string[] {
   const codex = codexHome(homeDir, env);
+  const on = (service: string, ...dirs: string[]) => (isOff(off, service) ? [] : dirs);
   return [
-    ...claudeConfigs(homeDir, env).map((config) => path.join(config.dir, 'projects')),
-    path.join(codex, 'sessions'),
-    path.join(codex, 'archived_sessions'),
-    path.join(homeDir, '.gemini'), // Antigravity's brain folders and Gemini CLI's chats
-    path.join(appDataDir(homeDir), 'orca', 'agy-sessions'), // Antigravity chats in Orca (antigravity.ts)
+    ...on('claude', ...claudeConfigs(homeDir, env).map((config) => path.join(config.dir, 'projects'))),
+    ...on('chatgpt', path.join(codex, 'sessions'), path.join(codex, 'archived_sessions')),
+    // Antigravity's brain folders and Gemini CLI's chats
+    ...(isOff(off, 'antigravity') && isOff(off, 'gemini') ? [] : [path.join(homeDir, '.gemini')]),
+    ...on('antigravity', path.join(appDataDir(homeDir), 'orca', 'agy-sessions')), // Antigravity chats in Orca (antigravity.ts)
     path.join(env.XDG_DATA_HOME?.trim() || path.join(homeDir, '.local', 'share'), 'opencode', 'storage'),
     ...clineTaskDirs(homeDir),
   ];
@@ -349,13 +356,13 @@ export async function collectMachine(options: CollectMachineOptions = {}): Promi
   const memo = options.limits?.memo;
   const homeDir = options.homeDir ?? os.homedir();
   const env = options.env ?? (path.resolve(homeDir) === path.resolve(os.homedir()) ? process.env : {});
-  // Orca turned off: no Orca answer, as if it gave nothing (agy can still be asked, #257).
+  // Orca turned off, or everything it reads removed: no Orca answer, as if it gave nothing (agy can still be asked, #257).
   const orca =
-    options.includeOrca === false
+    options.includeOrca === false || ['claude', 'chatgpt', 'antigravity', 'gemini'].every((service) => isOff(options.off, service))
       ? { results: [], antigravity: undefined }
       : !options.limits?.refresh && memo?.orca
       ? { results: memo.orca, antigravity: memo.orcaAntigravity, hasAntigravity: memo.orcaHasAntigravity, antigravitySaved: memo.orcaAntigravitySaved }
-      : await readOrcaAccounts({ nowMs: options.nowMs, runOrcaAccountList: options.runOrcaAccountList, ownLogins: readOwnLoginIds(homeDir, env) });
+      : await readOrcaAccounts({ nowMs: options.nowMs, runOrcaAccountList: options.runOrcaAccountList, ownLogins: readOwnLoginIds(homeDir, env, options.off) });
   if (memo) Object.assign(memo, { orca: orca.results, orcaAntigravity: orca.antigravity, orcaHasAntigravity: orca.hasAntigravity, orcaAntigravitySaved: orca.antigravitySaved });
   // Orca says only `Team`: Claude Code's own state file says which Team plan (#258).
   const plans = teamPlans(options, homeDir, env);
@@ -381,7 +388,9 @@ export async function collectMachine(options: CollectMachineOptions = {}): Promi
   // Antigravity's limits from agy, only where Orca has none in hand: one way per round (#257). On a
   // snapshot of their own (`antigravity_agy`), keyed by the account agy is signed in to and dated by
   // the reading, so the logs' snapshot keeps its tokens only and a failed read leaves the last value be.
-  const agy = await agyLimits(options, bundle.collectedAt, { has: orca.hasAntigravity === true, account: orca.antigravity });
+  const agy = isOff(options.off, 'antigravity')
+    ? undefined
+    : await agyLimits(options, bundle.collectedAt, { has: orca.hasAntigravity === true, account: orca.antigravity });
   const agyResults: CollectorResult[] = agy
     ? [
         {
@@ -401,13 +410,19 @@ export async function collectMachine(options: CollectMachineOptions = {}): Promi
         },
       ]
     : [];
-  const results = [...bundle.results.map((r) => (r.snapshot ? { ...r, snapshot: attribute(r.snapshot) } : r)), ...agyResults, ...orcaResults];
+  // What was removed leaves last: until here an account of Orca's also says whose this PC's logs are.
+  const results = [...bundle.results.map((r) => (r.snapshot ? { ...r, snapshot: attribute(r.snapshot) } : r)), ...agyResults, ...orcaResults].filter(
+    (r) => !r.snapshot || withoutOff([r.snapshot], options.off).length > 0,
+  );
+  const { resetCredits, ...payload } = bundle.payload;
+  const credits = resetCredits?.filter((c) => withoutOff([{ providerId: c.providerGroup, accountKey: c.accountKey }], options.off).length > 0);
   return {
     collectedAt: bundle.collectedAt,
     results,
     ...(agy?.accountKey ? { antigravityKey: agy.accountKey } : {}),
     payload: IngestPayloadSchema.parse({
-      ...bundle.payload,
+      ...payload,
+      ...(credits?.length ? { resetCredits: credits } : {}),
       snapshots: results.flatMap((r) => (r.snapshot ? [r.snapshot] : [])),
     }),
   };

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { HISTORY_PROVIDERS, HistoryPayloadSchema, type HistoryPayload } from '@ai-usage-widget/core';
-import { readHistory } from '@ai-usage-widget/collectors-local';
+import { isOff, readHistory, type OffList } from '@ai-usage-widget/collectors-local';
 import { networkReason } from './network.js';
 
 /**
@@ -86,6 +86,8 @@ export async function runHistory(o: {
   token: string | undefined;
   deviceId: string;
   key: string;
+  /** Removed services (off.ts): not read, and said to be waiting, so the server asks again once one has a card. */
+  off?: OffList;
   stderr: (line: string) => void;
   fetchImpl?: typeof fetch;
   nowMs?: number;
@@ -112,11 +114,11 @@ export async function runHistory(o: {
   const count = (n: unknown) => (typeof n === 'number' && Number.isFinite(n) ? n : 0);
   let kept = 0;
   let dropped = 0;
-  const waiting = new Set<(typeof HISTORY_PROVIDERS)[number]>();
+  const waiting = new Set<(typeof HISTORY_PROVIDERS)[number]>(HISTORY_PROVIDERS.filter((tool) => isOff(o.off, tool)));
   let read: Awaited<ReturnType<typeof readHistory>>;
   let last: Awaited<ReturnType<typeof post>>;
   try {
-    read = await readHistory({ homeDir: o.homeDir, nowMs: o.nowMs }, async (month) => {
+    read = await readHistory({ homeDir: o.homeDir, nowMs: o.nowMs, off: o.off }, async (month) => {
       const answer = await post({ deviceId: o.deviceId, ...month });
       kept += count(answer.kept);
       dropped += count(answer.dropped);

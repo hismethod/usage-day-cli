@@ -18,6 +18,7 @@ import { runLive } from './live.js';
 import { historyKey, runHistory, startHistory } from './history.js';
 import { RESET_REQUESTS_EVERY_MS, noteResetSwitch, serveResetRequests } from './reset-requests.js';
 import { askAgySwitch } from './agy-switch.js';
+import { askOff, readOff } from './off.js';
 import { networkReason, networkText, type NetworkReason } from './network.js';
 import { CLI_VERSION, UPDATE_CHECK_MS, confirmUpdate, installedCli, readUpdateState, updateCli } from './update.js';
 import { keepTokenKeys, limitsUnchanged, planPush, readSyncState, recordPush, syncStatePath, syncTarget, writeSyncState } from './sync-state.js';
@@ -29,8 +30,10 @@ import { stableDeviceId } from './device-id.js';
 import {
   LOCAL_COLLECTOR_PROVIDERS,
   collectMachine,
+  isOff,
   localLogDirs,
   logsChangedSince,
+  withoutOff,
   type LimitsMemo,
   type LocalCollectorProviderId,
 } from '@ai-usage-widget/collectors-local';
@@ -462,6 +465,8 @@ interface PushResult {
   accepted?: number;
   bucketsSent: number;
   full: boolean;
+  /** A removed service is back: the next round reads it and sends everything. */
+  again: boolean;
   /** The CLI version the site offers (`x-ai-usage-cli`), when it says. */
   latestCli?: number;
 }
@@ -478,11 +483,17 @@ async function collectAndPush(
   live?: { refresh: boolean; memo: LimitsMemo },
   onCollected?: (meters: string[]) => void,
 ): Promise<Round> {
+  const homeDir = parsed.homeDir ?? os.homedir();
+  const base = buildIngestUrl(settings.server).replace(/\/v1\/ingest$/, '');
+  const stateFile = syncStatePath(homeDir);
+  const state = readSyncState(stateFile);
+  const target = syncTarget(settings.server, settings.token);
+  // What its owner removed is left alone: as this server last said it, else asked before anything is read.
+  const off = !parsed.push || parsed.dryRun ? undefined : ((state?.target === target ? state.off : undefined) ?? (await askOff({ base, token: settings.token, fetchImpl: io.fetchImpl, memo: live?.memo })));
   // Antigravity's limits from agy (#257): the server's latest word on its switch, before a read is due.
-  if (live?.refresh && parsed.push && !parsed.dryRun) {
-    const homeDir = parsed.homeDir ?? os.homedir();
+  if (live?.refresh && parsed.push && !parsed.dryRun && !isOff(off, 'antigravity')) {
     await askAgySwitch({
-      base: buildIngestUrl(settings.server).replace(/\/v1\/ingest$/, ''),
+      base,
       token: settings.token,
       homeDir,
       memo: live.memo,
@@ -495,6 +506,7 @@ async function collectAndPush(
     limits: live,
     homeDir: parsed.homeDir,
     providers: parsed.providers,
+    off,
     deviceId: settings.deviceId,
     timezone: parsed.timezone,
     tzOffsetMinutes: parsed.tzOffsetMinutes,
@@ -527,10 +539,6 @@ async function collectAndPush(
       const reads = limitReadsOf(bundle);
       if (reads) headers['x-limit-reads'] = reads;
     }
-    const homeDir = parsed.homeDir ?? os.homedir();
-    const stateFile = syncStatePath(homeDir);
-    const state = readSyncState(stateFile);
-    const target = syncTarget(settings.server, settings.token);
     // A name the person gave wins anyway; otherwise a sync Orca missed keeps the keys Orca gave.
     const orca =
       parsed.noOrca || settings.accountKey
@@ -539,7 +547,7 @@ async function collectAndPush(
           ? 'down'
           : 'answered';
     const kept = keepTokenKeys(bundle.payload, state, orca, bundle.antigravityKey);
-    bundle = { ...bundle, payload: kept.payload };
+    bundle = { ...bundle, payload: { ...kept.payload, snapshots: withoutOff(kept.payload.snapshots, off) } };
     const plan = planPush(bundle.payload, state, { target, nowMs: bundle.collectedAt, forceFull: parsed.full });
     // A live round with no new hours sends nothing between limit refreshes (a tool wrote a prompt, not
     // usage), nor when the limits read as at the last push: once a run and every ALIVE_EVERY_MS it goes anyway.
@@ -562,7 +570,7 @@ async function collectAndPush(
       return { error: `Cannot reach ${url}: ${networkText(reason, io.lang ?? 'en', new URL(url).host)}`, reason };
     }
 
-    let body: { accepted?: number; error?: string; resetCredit?: boolean; history?: boolean } = {};
+    let body: { accepted?: number; error?: string; resetCredit?: boolean; history?: boolean; off?: unknown; resend?: boolean } = {};
     try {
       body = (await response.json()) as typeof body;
     } catch {
@@ -580,11 +588,14 @@ async function collectAndPush(
     // Whether its owner has reset credits on (#246): the live sync then reads them and asks for uses.
     if (live) noteResetSwitch(live.memo, response.status, body);
     if (!response.ok) return { error: describePushFailure(response.status, body.error), reason: 'server' };
+    let again = false;
     // An ad hoc push to another target must leave this PC's linked state alone.
     if (!settings.savedTarget || settings.savedTarget === target) {
       const marks = recordPush(state, bundle.payload, {
         target, nowMs: bundle.collectedAt, full: plan.full, tokenKeys: kept.tokenKeys, models: plan.models,
+        off: readOff(body.off), resend: body.resend === true,
       });
+      again = marks.lastFullAt === 0;
       if (settings.savedTarget) marks.terminal = terminalLimits(bundle.payload);
       const saved = await withHomeLock(homeDir, () => {
         if (linkTarget(readCliConfig(cliConfigPath(homeDir))) !== settings.savedTarget) return false;
@@ -620,6 +631,7 @@ async function collectAndPush(
       accepted: body.accepted,
       bucketsSent: plan.bucketsSent,
       full: plan.full,
+      again,
       latestCli: Number(response.headers.get('x-ai-usage-cli')) || undefined,
     };
   }
@@ -824,6 +836,7 @@ export async function runCli(
       token: settings.token,
       deviceId: settings.deviceId!,
       key: historyKey(syncTarget(settings.server, settings.token), settings.deviceId!),
+      off: readSyncState(syncStatePath(parsed.homeDir ?? os.homedir()))?.off,
       stderr: io.stderr,
       fetchImpl: io.fetchImpl,
     });
@@ -854,7 +867,7 @@ export async function runCli(
     try {
       return await runLive({
         homeDir,
-        dirs: localLogDirs(homeDir, path.resolve(homeDir) === path.resolve(os.homedir()) ? process.env : {}),
+        dirs: () => localLogDirs(homeDir, path.resolve(homeDir) === path.resolve(os.homedir()) ? process.env : {}, readSyncState(syncStatePath(homeDir))?.off),
         signal: stop.signal,
         stderr: io.stderr,
         side: {
@@ -891,7 +904,7 @@ export async function runCli(
               if (update.skipped !== 'current') io.stderr(`${new Date().toISOString()} Update skipped: ${update.skipped}`);
             }
           }
-          return { newTokens: (round.pushResult?.bucketsSent ?? 0) > 0 };
+          return { newTokens: (round.pushResult?.bucketsSent ?? 0) > 0, again: round.pushResult?.again };
         },
       });
     } finally {

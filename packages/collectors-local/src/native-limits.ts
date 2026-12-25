@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { accountIdentity, accountKeyFor, addModelLimit, claudeModelLimits, openAiModelLimits, type BalanceInfo, type UsageWindow } from '@ai-usage-widget/core';
 import { parseTimestampMs } from './fs-utils.js';
+import { isOff, type OffList } from './off.js';
 
 /**
  * Live subscription limits through this machine's own CLI logins (Claude Code, Codex), no Orca.
@@ -296,9 +297,9 @@ const SHELL_STARTUP_FILES = ['.zshenv', '.zprofile', '.zshrc', '.zlogin', '.bash
  * Only when the file is surely the one Orca read (review of #307): none of the variables that move
  * it (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_CUSTOM_OAUTH_URL`, `CODEX_HOME`) is set here or in the
  * shell's startup files. Set anywhere, Orca may read another folder than this job, and a reading
- * under the wrong account is worse than the default card.
+ * under the wrong account is worse than the default card. The files of a service that is off are not opened.
  */
-export function readOwnLoginIds(homeDir: string, env: LiveLimitOptions['env']): Partial<Record<'claude' | 'codex', { accountKey: string; accountAliases?: string[] }>> {
+export function readOwnLoginIds(homeDir: string, env: LiveLimitOptions['env'], off?: OffList): Partial<Record<'claude' | 'codex', { accountKey: string; accountAliases?: string[] }>> {
   // A startup file that is a link is not followed: it may lead into a protected folder (Documents,
   // iCloud) whose read asks the person on macOS, and one not read cannot rule a variable out.
   const linked = SHELL_STARTUP_FILES.some((f) => {
@@ -312,9 +313,8 @@ export function readOwnLoginIds(homeDir: string, env: LiveLimitOptions['env']): 
   const moved = (...names: string[]) => linked || names.some((n) => env[n]?.trim() || startup.includes(n));
   // Orca's and Claude Code's state file: the old `~/.claude/.config.json` while it exists, else `~/.claude.json`.
   const legacy = path.join(homeDir, '.claude', '.config.json');
-  const state = fs.existsSync(legacy) ? legacy : path.join(homeDir, '.claude.json');
-  const org = moved('CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_CUSTOM_OAUTH_URL') ? undefined : (readJson(state)?.oauthAccount as { organizationUuid?: unknown } | undefined)?.organizationUuid;
-  const chatgpt = moved('CODEX_HOME') ? undefined : (readJson(path.join(homeDir, '.codex', 'auth.json'))?.tokens as { account_id?: unknown } | undefined)?.account_id;
+  const org = isOff(off, 'claude') || moved('CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_CUSTOM_OAUTH_URL') ? undefined : (readJson(fs.existsSync(legacy) ? legacy : path.join(homeDir, '.claude.json'))?.oauthAccount as { organizationUuid?: unknown } | undefined)?.organizationUuid;
+  const chatgpt = isOff(off, 'chatgpt') || moved('CODEX_HOME') ? undefined : (readJson(path.join(homeDir, '.codex', 'auth.json'))?.tokens as { account_id?: unknown } | undefined)?.account_id;
   return {
     ...(typeof org === 'string' && org.length > 0 ? { claude: accountIdentity('claude', org) } : {}),
     ...(typeof chatgpt === 'string' && chatgpt.length > 0 ? { codex: accountIdentity('chatgpt', chatgpt) } : {}),
