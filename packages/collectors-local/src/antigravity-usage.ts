@@ -22,6 +22,8 @@ export const AGY_USAGE_TIMEOUT_MS = 30_000;
 export const AGY_VERSION_TIMEOUT_MS = 5_000;
 /** Before 1.1.11 `/usage` in print mode spends a model turn. */
 export const AGY_MIN_VERSION = '1.1.11';
+/** The first agy that reads the new sign-in slot, as Orca has it (agySignIn). */
+const AGY_UNIFIED_VERSION = '1.5.30';
 /** No background update (a Windows console stealing focus, Orca #27390) and none mid-read; agy wants `true`, not `1`. */
 export const AGY_ENV = { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' } as const;
 /** At most this often, as Orca does. */
@@ -104,11 +106,11 @@ export function agyRanModelTurn(stdout: string): boolean {
 /** agy 1.4.2 prints this after opening a browser sign-in page, then waits for it. */
 export const agyAskedSignIn = (stderr: string): boolean => stderr.includes('Authentication required. Please visit the URL');
 
-/** `1.5.23` (or `agy 1.5.23`) at least AGY_MIN_VERSION. */
-export function agyVersionOk(output: string): boolean {
+/** `1.5.23` (or `agy 1.5.23`) at least `min`. */
+export function agyVersionOk(output: string, min = AGY_MIN_VERSION): boolean {
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(output);
   if (!m) return false;
-  const [a, b, c] = AGY_MIN_VERSION.split('.').map(Number);
+  const [a, b, c] = min.split('.').map(Number);
   const v = [Number(m[1]), Number(m[2]), Number(m[3])];
   return v[0]! !== a ? v[0]! > a! : v[1]! !== b ? v[1]! > b! : v[2]! >= c!;
 }
@@ -239,7 +241,7 @@ const AGY_WINDOWS_CREDENTIAL = 'gemini:antigravity';
 // A listed credential is an indented `<label>: <target>` line (`대상: gemini:antigravity` on Korean Windows 11,
 // seen in the VM for a CredWriteW generic credential, #285); some show `LegacyGeneric:target=<target>`. The
 // header names the target too, but never right after `:` or `=` at a line's end.
-const WINDOWS_ENTRY = new RegExp(`[:=][ \\t]*${AGY_WINDOWS_CREDENTIAL}[ \\t]*$`, 'im');
+const windowsEntry = (target: string) => new RegExp(`[:=][ \\t]*${target}[ \\t]*$`, 'im');
 
 /**
  * What `cmdkey /list:gemini:antigravity` says: the credential is there, it is not (the listing came
@@ -247,10 +249,10 @@ const WINDOWS_ENTRY = new RegExp(`[:=][ \\t]*${AGY_WINDOWS_CREDENTIAL}[ \\t]*$`,
  * out, empty, or another credential only). Read by the target name and the layout alone, which no
  * language changes; a listing piped as UTF-16 reads the same once its NULs go.
  */
-export function windowsCredentialListed(listing: { code: number | null; stdout: string }): 'present' | 'absent' | 'unknown' {
+export function windowsCredentialListed(listing: { code: number | null; stdout: string }, target = AGY_WINDOWS_CREDENTIAL): 'present' | 'absent' | 'unknown' {
   const out = listing.stdout.replace(/\0/g, '');
   if (listing.code !== 0 || !out.trim()) return 'unknown';
-  if (WINDOWS_ENTRY.test(out)) return 'present';
+  if (windowsEntry(target).test(out)) return 'present';
   return /^[ \t]+\S/m.test(out) ? 'unknown' : 'absent';
 }
 
@@ -264,36 +266,47 @@ export function windowsCredentialListed(listing: { code: number | null; stdout: 
  * stop lifts when the switch is turned on again, not on a new sign-in. On Linux only the file store
  * can be seen without a prompt (agy may keep the sign-in in the Secret Service): without it, or when
  * cmdkey cannot tell, agy is not asked.
+ *
+ * agy 1.5.30's new Google sign-in goes to a slot of its own in the same stores (`antigravity-unified`), and a mark in
+ * `~/.gemini` says agy now reads that one alone (seen with agy 1.6.4; Orca 1.4.319 follows it the same way, with this
+ * Windows name). So with the mark the new slot comes first, then the old one as before. Linux keeps the old slot only:
+ * there agy puts the mark elsewhere when it uses the file store, the only one seen here.
  */
 export async function agySignIn(
   homeDir: string,
   platform: NodeJS.Platform = process.platform,
   probe: Probe = runQuiet,
-): Promise<{ evidence: string } | { status: 'signed_out' | 'keychain_locked' | 'cannot_check' }> {
-  let windows: ReturnType<typeof windowsCredentialListed> | undefined;
-  if (platform === 'win32') {
-    windows = windowsCredentialListed(await probe(system32('cmdkey.exe'), [`/list:${AGY_WINDOWS_CREDENTIAL}`], 5_000));
-    if (windows === 'present') return { evidence: 'wincred' };
-  }
-  if (platform === 'darwin') {
-    const item = await probe('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity'], 3_000);
-    if (item.code === 0 && item.stdout) {
-      // Attributes read even from a locked keychain: its lock state decides, as agy would prompt to unlock it.
-      const keychain = /^keychain:\s+"(.+)"$/m.exec(item.stdout)?.[1];
-      const lock = await probe('/usr/bin/osascript', ['-l', 'JavaScript', '-e', KEYCHAIN_LOCK_CHECK_JXA, ...(keychain ? [keychain] : [])], 5_000);
-      if (lock.stdout.trim() !== 'unlocked') return { status: 'keychain_locked' };
-      const changed = /"mdat"<timedate>=(?:0x[0-9A-F]+\s+)?"([^"]+)"/.exec(item.stdout)?.[1] ?? 'present';
-      return { evidence: `keychain:${changed}` };
+  unified = (platform === 'darwin' || platform === 'win32') && fs.existsSync(path.join(homeDir, '.gemini', 'antigravity-unified-session')),
+): Promise<{ evidence: string; unified: boolean } | { status: 'signed_out' | 'keychain_locked' | 'cannot_check' }> {
+  let told = platform === 'darwin' || platform === 'win32';
+  for (const slot of unified ? ['-unified', ''] : ['']) {
+    const found = (evidence: string) => ({ evidence, unified: slot !== '' });
+    if (platform === 'win32') {
+      const target = AGY_WINDOWS_CREDENTIAL + slot;
+      const listed = windowsCredentialListed(await probe(system32('cmdkey.exe'), [`/list:${target}`], 5_000), target);
+      if (listed === 'present') return found(`wincred${slot}`);
+      if (listed === 'unknown') told = false;
     }
-    if (item.code !== ITEM_NOT_FOUND) return { status: 'keychain_locked' };
+    if (platform === 'darwin') {
+      const item = await probe('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', `antigravity${slot}`], 3_000);
+      if (item.code === 0 && item.stdout) {
+        // Attributes read even from a locked keychain: its lock state decides, as agy would prompt to unlock it.
+        const keychain = /^keychain:\s+"(.+)"$/m.exec(item.stdout)?.[1];
+        const lock = await probe('/usr/bin/osascript', ['-l', 'JavaScript', '-e', KEYCHAIN_LOCK_CHECK_JXA, ...(keychain ? [keychain] : [])], 5_000);
+        if (lock.stdout.trim() !== 'unlocked') return { status: 'keychain_locked' };
+        const changed = /"mdat"<timedate>=(?:0x[0-9A-F]+\s+)?"([^"]+)"/.exec(item.stdout)?.[1] ?? 'present';
+        return found(`keychain:${changed}`);
+      }
+      if (item.code !== ITEM_NOT_FOUND) return { status: 'keychain_locked' };
+    }
+    try {
+      const file = fs.statSync(path.join(homeDir, '.gemini', 'antigravity-cli', `antigravity-oauth-token${slot}`));
+      if (file.isFile()) return found(`file:${Math.round(file.mtimeMs)}`);
+    } catch {
+      // No file store.
+    }
   }
-  try {
-    const file = fs.statSync(path.join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'));
-    if (file.isFile()) return { evidence: `file:${Math.round(file.mtimeMs)}` };
-  } catch {
-    // No file store.
-  }
-  return { status: platform === 'darwin' || windows === 'absent' ? 'signed_out' : 'cannot_check' };
+  return { status: told ? 'signed_out' : 'cannot_check' };
 }
 
 /**
@@ -312,8 +325,8 @@ export interface AgyState {
   /** A sign-in page or a spent turn: no run while the switch's `since` and the sign-in's `evidence` are the same. */
   hold?: { since: number; evidence: string; status: 'held' | 'signed_out' };
   status?: { status: AgyStatus; at: number };
-  /** The `status` the server last heard (cli agy-switch.ts): the same one is not said again (review N6). */
-  reported?: { status: AgyStatus; at: number };
+  /** The `status` the server last heard (cli agy-switch.ts), and through which link (its hash): the same one is not said again (review N6). */
+  reported?: { status: AgyStatus; at: number; to?: string };
 }
 
 const stateFile = (homeDir: string) => path.join(homeDir, '.ai-usage-widget', 'agy-usage.json');
@@ -341,21 +354,29 @@ export function writeAgyState(homeDir: string, state: AgyState): boolean {
 }
 
 /**
- * One read, Orca's way: a saved sign-in seen first (else agy is not started, so no browser sign-in
- * page and no keychain dialog), agy found, a version that answers `/usage` without a model turn, then
- * the read. A sign-in page it opened anyway, or a turn it spent, holds every later read until the
- * switch is turned on again or the sign-in changes (review S8). Not found and too old stay quiet.
+ * One read, Orca's way: agy found, a saved sign-in seen (else agy is not started, so no browser sign-in
+ * page and no keychain dialog), a version that answers `/usage` without a model turn, then the read. A
+ * sign-in page it opened anyway, or a turn it spent, holds every later read until the switch is turned
+ * on again or the sign-in changes (review S8). Too old stays quiet.
  */
 export async function readAgyUsage(deps: AgyUsageDeps, hold?: AgyState['hold']): Promise<AgyUsageResult> {
-  const signIn = await agySignIn(deps.homeDir, deps.platform, deps.probe);
-  if ('status' in signIn) return signIn;
-  if (hold && hold.since === deps.since && hold.evidence === signIn.evidence) return { status: 'held', evidence: signIn.evidence };
   const env = deps.env ?? process.env;
   const program = agyCandidates(deps.homeDir, env, deps.platform)[0];
   if (!program) return { status: 'not_found' };
+  const isHeld = (evidence: string) => hold?.since === deps.since && hold.evidence === evidence;
+  let signIn = await agySignIn(deps.homeDir, deps.platform, deps.probe);
+  if ('status' in signIn) return signIn;
+  if (isHeld(signIn.evidence)) return { status: 'held', evidence: signIn.evidence };
   const run = deps.run ?? ((p, args, ms) => runAgy(p, args, ms, env));
   const version = await run(program, ['--version'], AGY_VERSION_TIMEOUT_MS);
-  if (version.code !== 0 || version.timedOut || !agyVersionOk(version.stdout.trim() ? version.stdout : version.stderr)) return { status: 'too_old' };
+  const said = version.stdout.trim() ? version.stdout : version.stderr;
+  if (version.code !== 0 || version.timedOut || !agyVersionOk(said)) return { status: 'too_old' };
+  if (signIn.unified && !agyVersionOk(said, AGY_UNIFIED_VERSION)) {
+    // An older agy beside a newer one reads the old slot alone: without a sign-in there it would open a sign-in page.
+    signIn = await agySignIn(deps.homeDir, deps.platform, deps.probe, false);
+    if ('status' in signIn) return { status: 'too_old' };
+    if (isHeld(signIn.evidence)) return { status: 'held', evidence: signIn.evidence };
+  }
   const result = await run(program, AGY_USAGE_ARGS, AGY_USAGE_TIMEOUT_MS);
   const reading = parseAgyUsage(result.stdout);
   if (!reading && agyAskedSignIn(result.stderr)) return { status: 'signed_out', evidence: signIn.evidence };

@@ -109,7 +109,8 @@ export const MAX_MODELS_PER_DAY = 12;
 
 /**
  * How a PC's last read of Antigravity's limits through agy went (#257): sent with its question to the
- * server, shown on the web. `not_found` and `too_old` stay quiet.
+ * server, shown on the web. `not_found` (no agy: Antigravity's app alone) and `signed_out` come with
+ * what to do (web AgySetup); `too_old` stays quiet.
  */
 export const AGY_STATUSES = ['ok', 'signed_out', 'keychain_locked', 'cannot_check', 'held', 'failed', 'not_found', 'too_old'] as const;
 export type AgyStatus = (typeof AGY_STATUSES)[number];
